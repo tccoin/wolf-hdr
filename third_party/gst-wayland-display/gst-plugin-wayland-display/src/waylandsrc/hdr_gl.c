@@ -8,6 +8,8 @@
 #include <gst/gl/gstglcontext.h>
 #include <gst/gl/gstglfuncs.h>
 #include <gst/gl/gstglmemory.h>
+#include <gst/gl/gstglmemorypbo.h>
+#include <gst/gl/gstglbufferpool.h>
 #include <gst/gl/gstglutils.h>
 #include <gst/video/video.h>
 
@@ -26,6 +28,8 @@ struct WolfHdrGl {
   GLint reference_white_uniform;
   gfloat sdr_reference_white_nits;
   gboolean transform_ready;
+  GstBufferPool *output_pool;
+  guint pool_width, pool_height;
 };
 
 typedef struct {
@@ -42,6 +46,7 @@ typedef struct {
   gboolean native_pq;
   guint32 fourcc;
   GLuint source_texture;
+  GLuint pooled_texture;
 } ImportJob;
 
 typedef struct {
@@ -71,6 +76,10 @@ wolf_hdr_gl_unref (WolfHdrGl *bridge)
     return;
   if (bridge->retired_cleanups != NULL)
     g_ptr_array_unref (bridge->retired_cleanups);
+  if (bridge->output_pool != NULL) {
+    gst_buffer_pool_set_active (bridge->output_pool, FALSE);
+    gst_object_unref (bridge->output_pool);
+  }
   g_mutex_clear (&bridge->cleanup_lock);
   gst_clear_object (&bridge->context);
   gst_clear_object (&bridge->display);
@@ -298,26 +307,39 @@ import_ab30_on_gl_thread (GstGLContext *context, gpointer user_data)
   gl->BindTexture (GL_TEXTURE_2D, 0);
 
   {
-    GLuint output_texture = 0;
+    GLuint output_texture = job->pooled_texture;
     if (!job->bridge->transform_ready) {
       GST_ERROR ("HDR GL bridge: HDR transform is unavailable");
       return;
     }
-    gl->GenTextures (1, &output_texture);
+    /* cudaupload's GL/PBO interop shares this worker context. Do not inherit
+     * pixel-buffer bindings or raster state from its transfer helpers. */
+    gl->BindBuffer (GL_PIXEL_UNPACK_BUFFER, 0);
+    gl->BindBuffer (GL_PIXEL_PACK_BUFFER, 0);
+    gl->Disable (GL_SCISSOR_TEST);
+    gl->Disable (GL_BLEND);
+    gl->Disable (GL_DEPTH_TEST);
+    gl->Disable (GL_STENCIL_TEST);
+    gl->Disable (GL_CULL_FACE);
+    gl->ColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (output_texture == 0)
+      gl->GenTextures (1, &output_texture);
     gl->BindTexture (GL_TEXTURE_2D, output_texture);
     gl->TexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl->TexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl->TexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl->TexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    gl->TexImage2D (GL_TEXTURE_2D, 0, GL_RGB10_A2, job->width, job->height, 0,
-        GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, NULL);
+    if (job->pooled_texture == 0)
+      gl->TexImage2D (GL_TEXTURE_2D, 0, GL_RGB10_A2, job->width, job->height, 0,
+          GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, NULL);
     gl->BindFramebuffer (GL_FRAMEBUFFER, job->bridge->fbo);
     gl->FramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
         output_texture, 0);
     if (gl->CheckFramebufferStatus (GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
       GST_ERROR ("HDR GL bridge: HDR framebuffer is incomplete");
       gl->BindFramebuffer (GL_FRAMEBUFFER, 0);
-      gl->DeleteTextures (1, &output_texture);
+      if (job->pooled_texture == 0)
+        gl->DeleteTextures (1, &output_texture);
       return;
     }
     gl->Viewport (0, 0, job->width, job->height);
@@ -416,6 +438,8 @@ wolf_hdr_gl_import_ab30_dmabuf (WolfHdrGl *bridge, GstBuffer *input,
   GstBuffer *output;
   TextureCleanup *cleanup;
   gpointer wrapped_texture[1];
+  GstBuffer *pooled = NULL;
+  GstMapInfo pooled_map = GST_MAP_INFO_INIT;
 
   if (bridge == NULL || input == NULL || gst_buffer_n_memory (input) != 1)
     return NULL;
@@ -452,15 +476,87 @@ wolf_hdr_gl_import_ab30_dmabuf (WolfHdrGl *bridge, GstBuffer *input,
       return NULL;
   }
   job.image = EGL_NO_IMAGE_KHR;
+  /* cudaupload only supports GPU GL interop for GLMemoryPBO, not plain
+   * wrapped GLMemory. A persistent pool additionally caches CUDA registration
+   * on each memory object instead of registering/unregistering every frame.
+   * The opt-out exists only for reproducible performance comparisons. */
+  if (g_strcmp0 (g_getenv ("WOLF_HDR_GL_POOL"), "0") != 0) {
+    if (bridge->output_pool != NULL &&
+        (bridge->pool_width != width || bridge->pool_height != height)) {
+      gst_buffer_pool_set_active (bridge->output_pool, FALSE);
+      gst_clear_object (&bridge->output_pool);
+    }
+    if (bridge->output_pool == NULL) {
+      GstVideoInfo info;
+      gst_video_info_init (&info);
+      gst_video_info_set_format (&info, GST_VIDEO_FORMAT_RGB10A2_LE, width, height);
+      GstCaps *caps = gst_video_info_to_caps (&info);
+      gst_caps_set_features (caps, 0,
+          gst_caps_features_new (GST_CAPS_FEATURE_MEMORY_GL_MEMORY, NULL));
+      GstBufferPool *pool = gst_gl_buffer_pool_new (bridge->context);
+      GstStructure *config = gst_buffer_pool_get_config (pool);
+      GstAllocator *pbo = gst_allocator_find (GST_GL_MEMORY_PBO_ALLOCATOR_NAME);
+      if (pbo == NULL) {
+        GST_ERROR ("HDR GL bridge: GLMemoryPBO allocator unavailable");
+        gst_structure_free (config);
+        gst_caps_unref (caps);
+        gst_object_unref (pool);
+        return NULL;
+      }
+      gst_buffer_pool_config_set_params (config, caps, info.size, 2, 8);
+      gst_buffer_pool_config_set_allocator (config, pbo, NULL);
+      gst_buffer_pool_config_add_option (config, GST_BUFFER_POOL_OPTION_VIDEO_META);
+      gst_buffer_pool_config_add_option (config, GST_BUFFER_POOL_OPTION_GL_TEXTURE_TARGET_2D);
+      gst_caps_unref (caps);
+      gst_clear_object (&pbo);
+      if (!gst_buffer_pool_set_config (pool, config) ||
+          !gst_buffer_pool_set_active (pool, TRUE)) {
+        gst_object_unref (pool);
+        return NULL;
+      }
+      bridge->output_pool = pool;
+      bridge->pool_width = width;
+      bridge->pool_height = height;
+    }
+    if (gst_buffer_pool_acquire_buffer (bridge->output_pool, &pooled, NULL) != GST_FLOW_OK)
+      return NULL;
+    if (!gst_is_gl_memory_pbo (gst_buffer_peek_memory (pooled, 0))) {
+      GST_ERROR ("HDR GL bridge: output pool did not allocate GPU-interoperable PBO memory");
+      gst_buffer_unref (pooled);
+      return NULL;
+    }
+    /* Pool GL storage is allocated lazily. Mapping for a GPU write both
+     * materializes the texture and marks its PBO copy dirty on unmap. */
+    if (!gst_memory_map (gst_buffer_peek_memory (pooled, 0), &pooled_map,
+            GST_MAP_WRITE | GST_MAP_GL)) {
+      gst_buffer_unref (pooled);
+      return NULL;
+    }
+    job.pooled_texture = *(GLuint *) pooled_map.data;
+  }
   gst_gl_context_thread_add (bridge->context, import_ab30_on_gl_thread, &job);
+  if (pooled != NULL)
+    gst_memory_unmap (gst_buffer_peek_memory (pooled, 0), &pooled_map);
   if (!job.ok) {
     if (job.image != EGL_NO_IMAGE_KHR) {
       TextureCleanup orphan = { bridge, bridge->context,
           GST_GL_DISPLAY_EGL (gst_gl_context_get_display (bridge->context))->display,
-          job.image, job.texture, job.source_texture };
-      destroy_texture_on_gl_thread (bridge->context, &orphan);
+          job.image, pooled != NULL ? 0 : job.texture, job.source_texture, 0 };
+      gst_gl_context_thread_add (bridge->context, destroy_texture_on_gl_thread, &orphan);
     }
+    gst_clear_buffer (&pooled);
     return NULL;
+  }
+
+  if (pooled != NULL) {
+    /* glFinish above completed the private copy. Release only the imported
+     * source; pool reference counts keep the destination from being reused
+     * until cudaupload has finished its GPU/PBO read. */
+    TextureCleanup imported = { .image = job.image,
+      .source_texture = job.source_texture,
+      .display = GST_GL_DISPLAY_EGL (gst_gl_context_get_display (bridge->context))->display };
+    gst_gl_context_thread_add (bridge->context, destroy_texture_on_gl_thread, &imported);
+    return pooled;
   }
 
   gst_video_info_init (&video_info);
@@ -486,11 +582,9 @@ wolf_hdr_gl_import_ab30_dmabuf (WolfHdrGl *bridge, GstBuffer *input,
     free_texture_cleanup (cleanup);
     return NULL;
   }
-  /* The default for a desktop GL 3 context is the PBO allocator.  That
-   * allocator adds a CPU download path for wrapped textures; this bridge
-   * hands NVENC an EGL-imported/output-only texture and must remain entirely
-   * on the GL path.  In the SDR-to-PQ case the PBO path corrupts its wrapped
-   * texture lifetime as buffers are recycled. */
+  /* Diagnostic reference path only. The normal pool owns its textures and
+   * uses PBO/CUDA GPU interop; plain wrapped GLMemory takes a CPU readback in
+   * cudaupload, despite advertising GLMemory caps. */
   allocator = GST_GL_MEMORY_ALLOCATOR (
       gst_allocator_find (GST_GL_MEMORY_ALLOCATOR_NAME));
   if (allocator == NULL) {
