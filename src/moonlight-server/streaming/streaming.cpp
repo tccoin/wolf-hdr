@@ -14,6 +14,7 @@
 #include <immer/box.hpp>
 #include <memory>
 #include <optional>
+#include <streaming/interpipe.hpp>
 #include <streaming/streaming.hpp>
 #include <thread>
 
@@ -94,8 +95,14 @@ std::string initial_video_colorimetry(bool hdr_requested, events::ColorSpace req
 }
 
 std::pair<std::string, std::string> get_color_params(immer::box<events::VideoSession> video_session) {
-  std::string color_range = (video_session->color_range == events::ColorRange::JPEG) ? "jpeg" : "mpeg2";
-  return std::make_pair(color_range,
+  // `{color_range}` is substituted into GStreamer's `chroma-site` caps field,
+  // not a colour-range field.  JPEG/MPEG is a Moonlight CSC range selection,
+  // while chroma siting describes the layout of the 4:2:0 samples.  Treating
+  // the former as the latter makes clients with different CSC preferences
+  // advertise incompatible raw caps, so a second client cannot join a lobby.
+  // MPEG-2 siting is the standard for the NV12/P010 transport used here.
+  constexpr auto chroma_site = "mpeg2";
+  return std::make_pair(chroma_site,
                         initial_video_colorimetry(video_session->hdr_requested, video_session->color_space));
 }
 
@@ -377,11 +384,57 @@ void start_video_producer(const std::string &session_id,
         gst_bus_set_sync_handler(bus, bus_sync_handler, ctx_data_ptr.get(), nullptr);
         gst_object_unref(bus);
 
+        // A client keeps its Wolf UI compositor when it joins a lobby so that
+        // returning to the app picker is immediate. Keep that Wayland server
+        // alive, but stop requesting/converting frames while its UI is hidden.
+        // Apply transitions on the producer's GLib context, not from an input
+        // or interpipe callback that might hold a streaming lock.
+        auto context = gst_main_context_ptr(g_main_context_ref_thread_default(), ::g_main_context_unref);
+        auto stopping = std::make_shared<bool>(false);
+        auto dispatch = [context, pipeline](std::function<void(GstElement *)> fn) {
+          auto action = new std::function<void()>([pipeline, fn = std::move(fn)] { fn(pipeline.get()); });
+          g_main_context_invoke_full(
+              context.get(),
+              G_PRIORITY_DEFAULT,
+              [](gpointer data) -> gboolean {
+                (*static_cast<std::function<void()> *>(data))();
+                return G_SOURCE_REMOVE;
+              },
+              action,
+              [](gpointer data) { delete static_cast<std::function<void()> *>(data); });
+        };
+        auto visibility_handler = event_bus->register_handler<immer::box<events::SwitchStreamProducerEvents>>(
+            [session_id, dispatch, stopping](const immer::box<events::SwitchStreamProducerEvents> &ev) {
+              // Lobby IDs are UUIDs; only the matching client's UI producer is
+              // paused. Never pause a shared lobby when one viewer switches.
+              if (std::to_string(ev->session_id) != session_id) {
+                return;
+              }
+              const bool visible = ev->interpipe_src_id == session_id;
+              dispatch([session_id, stopping, visible](GstElement *element) {
+                if (*stopping) {
+                  return;
+                }
+                const auto target = visible ? GST_STATE_PLAYING : GST_STATE_PAUSED;
+                const auto result = gst_element_set_state(element, target);
+                logs::log(result == GST_STATE_CHANGE_FAILURE ? logs::warning : logs::debug,
+                          "[GSTREAMER] UI producer {} visibility={} state-change={}",
+                          session_id,
+                          visible,
+                          static_cast<int>(result));
+              });
+            });
+
         auto stop_handler = event_bus->register_handler<immer::box<events::StopStreamEvent>>(
-            [session_id, pipeline](const immer::box<events::StopStreamEvent> &ev) {
+            [session_id, dispatch, stopping](const immer::box<events::StopStreamEvent> &ev) {
               if (std::to_string(ev->session_id) == session_id) {
                 logs::log(logs::debug, "[GSTREAMER] Stopping video producer: {}", session_id);
-                gst_element_send_event(pipeline.get(), gst_event_new_eos());
+                dispatch([stopping](GstElement *element) {
+                  *stopping = true;
+                  // A paused live pipeline must run to deliver EOS to its bus.
+                  gst_element_set_state(element, GST_STATE_PLAYING);
+                  gst_element_send_event(element, gst_event_new_eos());
+                });
               }
             });
 
@@ -394,7 +447,8 @@ void start_video_producer(const std::string &session_id,
             });
 
         return immer::array<immer::box<events::EventBusHandlers>>{std::move(stop_handler),
-                                                                  std::move(stop_lobby_handler)};
+                                                                  std::move(stop_lobby_handler),
+                                                                  std::move(visibility_handler)};
       },
       [session_id, event_bus, failure_reported](const std::string &error) {
         if (!failure_reported->exchange(true)) {
@@ -658,7 +712,7 @@ void start_streaming_video(immer::box<events::VideoSession> video_session,
   auto pipeline_template = prepare_video_pipeline(video_session->gst_pipeline, video_session->hdr_requested);
   auto pipeline = fmt::format(
       fmt::runtime(pipeline_template),
-      fmt::arg("session_id", initial_producer_id),
+      fmt::arg("session_id", video_session->session_id),
       fmt::arg("width", video_session->display_mode.width),
       fmt::arg("height", video_session->display_mode.height),
       fmt::arg("fps", video_session->display_mode.refreshRate),
@@ -705,7 +759,11 @@ void start_streaming_video(immer::box<events::VideoSession> video_session,
   auto failure_reported = std::make_shared<std::atomic_bool>(false);
   run_pipeline(
       pipeline,
-      [video_session, event_bus, udp_sink, ctx_data_ptr](auto pipeline) {
+      [video_session, event_bus, udp_sink, ctx_data_ptr, initial_producer_id](auto pipeline) {
+        bind_initial_interpipe_producer(pipeline.get(),
+                                        std::to_string(video_session->session_id),
+                                        initial_producer_id,
+                                        "video");
         if (auto app_sink_el = gst_bin_get_by_name(GST_BIN(pipeline.get()), "wolf_udp_sink")) {
           logs::log(logs::debug, "Setting up wolf_udp_sink");
           g_assert(GST_IS_APP_SINK(app_sink_el));
@@ -828,7 +886,7 @@ void start_streaming_audio(immer::box<events::AudioSession> audio_session,
                            const std::string &initial_producer_id) {
   auto pipeline = fmt::format(
       fmt::runtime(audio_session->gst_pipeline),
-      fmt::arg("session_id", initial_producer_id),
+      fmt::arg("session_id", audio_session->session_id),
       fmt::arg("channels", audio_session->audio_mode.channels),
       fmt::arg("bitrate", audio_session->audio_mode.bitrate),
       // TODO: opusenc hardcodes those two
@@ -853,7 +911,8 @@ void start_streaming_audio(immer::box<events::AudioSession> audio_session,
   auto failure_reported = std::make_shared<std::atomic_bool>(false);
   run_pipeline(
       pipeline,
-      [session_id = audio_session->session_id, udp_sink, event_bus](auto pipeline) {
+      [session_id = audio_session->session_id, udp_sink, event_bus, initial_producer_id](auto pipeline) {
+        bind_initial_interpipe_producer(pipeline.get(), std::to_string(session_id), initial_producer_id, "audio");
         if (auto app_sink_el = gst_bin_get_by_name(GST_BIN(pipeline.get()), "wolf_udp_sink")) {
           logs::log(logs::debug, "Setting up wolf_udp_sink");
           g_assert(GST_IS_APP_SINK(app_sink_el));

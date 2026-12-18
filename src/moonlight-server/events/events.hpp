@@ -10,6 +10,8 @@
 #include <core/virtual-display.hpp>
 #include <cstddef>
 #include <eventbus/event_bus.hpp>
+#include <helpers/keyboard_modifiers.hpp>
+#include <helpers/producer_lifecycle.hpp>
 #include <helpers/tsqueue.hpp>
 #include <immer/array.hpp>
 #include <immer/atom.hpp>
@@ -472,6 +474,7 @@ struct StreamSession {
   // endpoint agree about whether there is still an application producing
   // frames for the compositor.
   std::shared_ptr<std::atomic_bool> runner_active = std::make_shared<std::atomic_bool>(false);
+  std::shared_ptr<ProducerLifecycle> producer_lifecycle = std::make_shared<ProducerLifecycle>();
 
   std::shared_ptr<EventBusType> event_bus;
   immer::box<wolf::config::ClientSettings> client_settings;
@@ -486,8 +489,7 @@ struct StreamSession {
   // RTSP ANNOUNCE is parsed after the StreamSession has been copied into the
   // control-server state. Share the negotiated Moonlight feature bits so the
   // encrypted ENet sender can safely gate optional control packets.
-  std::shared_ptr<std::atomic<std::uint32_t>> client_feature_flags =
-      std::make_shared<std::atomic<std::uint32_t>>(0);
+  std::shared_ptr<std::atomic<std::uint32_t>> client_feature_flags = std::make_shared<std::atomic<std::uint32_t>>(0);
 
   // Moonlight protocol extension to support IP-less connections
   std::array<char, 16> rtp_secret_payload;
@@ -521,6 +523,7 @@ struct StreamSession {
   // virtual devices
   std::shared_ptr<std::optional<MouseTypes>> mouse = std::make_shared<std::optional<MouseTypes>>();
   std::shared_ptr<std::optional<KeyboardTypes>> keyboard = std::make_shared<std::optional<KeyboardTypes>>();
+  std::shared_ptr<input::KeyboardModifiers> keyboard_modifiers = std::make_shared<input::KeyboardModifiers>();
   std::shared_ptr<std::optional<TouchScreenTypes>> touch_screen =
       std::make_shared<std::optional<TouchScreenTypes>>(); /* Now added at the start */
 

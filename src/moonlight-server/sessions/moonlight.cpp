@@ -16,9 +16,8 @@ using session_devices = immer::map<std::string /* session_id */, std::shared_ptr
 // dispatching SwitchStreamProducerEvents earlier is racy because the new
 // pipelines have not registered their handlers yet, leaving Moonlight stuck
 // on the Wolf UI producer.
-static std::string current_producer_id(
-    const std::shared_ptr<immer::atom<immer::vector<events::Lobby>>> &lobbies,
-    std::size_t session_id) {
+static std::string current_producer_id(const std::shared_ptr<immer::atom<immer::vector<events::Lobby>>> &lobbies,
+                                       std::size_t session_id) {
   if (const auto lobby = state::get_lobby_by_connected_session(lobbies->load(), std::to_string(session_id))) {
     return lobby->id;
   }
@@ -114,7 +113,10 @@ setup_moonlight_handlers(const immer::box<state::AppState> &app_state,
           logs::log(logs::debug, "[STREAM_SESSION] Create wayland compositor");
 
           // Start Gstreamer producer pipeline
-          std::thread([session, on_ready, gst_context = app_state->gst_context]() {
+          std::thread([session,
+                       on_ready,
+                       gst_context = app_state->gst_context,
+                       producer_done = session->producer_lifecycle->begin()]() {
             streaming::start_video_producer(
                 std::to_string(session->session_id),
                 streaming::producer_caps_for_output(session->app->video_producer_buffer_caps,
@@ -152,7 +154,8 @@ setup_moonlight_handlers(const immer::box<state::AppState> &app_state,
                 events::PlugDeviceEvent{.session_id = std::to_string(session->session_id),
                                         .udev_events = keyboard_ptr.get_udev_events(),
                                         .udev_hw_db_entries = keyboard_ptr.get_udev_hw_db_entries()}));
-            session->keyboard->emplace(std::move(keyboard_ptr));
+            input::replace_keyboard(*session->keyboard_modifiers,
+                                    [&] { session->keyboard->emplace(std::move(keyboard_ptr)); });
           }
           on_ready->set_value({});
         }
@@ -168,7 +171,10 @@ setup_moonlight_handlers(const immer::box<state::AppState> &app_state,
                                  .mode = state::get_audio_mode(session->audio_channel_count, true)});
           session->audio_sink->store(v_device);
 
-          std::thread([session, audio_server = audio_server->server, v_device]() {
+          std::thread([session,
+                       audio_server = audio_server->server,
+                       v_device,
+                       producer_done = session->producer_lifecycle->begin()]() {
             // module-null-sink is loaded asynchronously.  Do not construct
             // pulsesrc until Pulse has acknowledged its monitor source.
             v_device->sink_idx.get();
@@ -191,7 +197,8 @@ setup_moonlight_handlers(const immer::box<state::AppState> &app_state,
 
           // Set virtual devices
           session->mouse->emplace(virtual_display::WaylandMouse(wl_state));
-          session->keyboard->emplace(virtual_display::WaylandKeyboard(wl_state));
+          input::replace_keyboard(*session->keyboard_modifiers,
+                                  [&] { session->keyboard->emplace(virtual_display::WaylandKeyboard(wl_state)); });
           session->touch_screen->emplace(virtual_display::WaylandTouchScreen(wl_state));
 
           if (!wait_for_wayland_socket(runtime_dir, ready.wayland_socket_name)) {
@@ -279,9 +286,8 @@ setup_moonlight_handlers(const immer::box<state::AppState> &app_state,
       }));
 
   handlers.push_back(app_state->event_bus->register_handler<immer::box<events::VideoSession>>(
-      [ev_bus = app_state->event_bus,
-       gst_context = app_state->gst_context,
-       lobbies = app_state->lobbies](const immer::box<events::VideoSession> &sess) {
+      [ev_bus = app_state->event_bus, gst_context = app_state->gst_context, lobbies = app_state->lobbies](
+          const immer::box<events::VideoSession> &sess) {
         // Start a thread that will wait for the RTP ping event
         std::thread([sess, ev_bus, gst_context, lobbies]() {
           auto ping_ev = wait_for_ping<events::RTPVideoPingEvent>(ev_bus, sess);
@@ -298,7 +304,8 @@ setup_moonlight_handlers(const immer::box<state::AppState> &app_state,
       }));
 
   handlers.push_back(app_state->event_bus->register_handler<immer::box<events::AudioSession>>(
-      [ev_bus = app_state->event_bus, audio_server, lobbies = app_state->lobbies](const immer::box<events::AudioSession> &sess) {
+      [ev_bus = app_state->event_bus, audio_server, lobbies = app_state->lobbies](
+          const immer::box<events::AudioSession> &sess) {
         // Start a thread that will wait for the RTP ping event
         std::thread([sess, ev_bus, audio_server, lobbies]() {
           auto ping_ev = wait_for_ping<events::RTPAudioPingEvent>(ev_bus, sess);

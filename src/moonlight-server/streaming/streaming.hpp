@@ -120,6 +120,13 @@ static bool run_pipeline(
   g_main_loop_run(loop.get());
 
   /* Out of the main loop, clean up nicely */
+  // The bus source owns references and callbacks into this stack frame. Drop
+  // it explicitly, otherwise retired producer nodes can survive a rebuild.
+  auto finished_bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline.get()));
+  g_signal_handlers_disconnect_by_data(finished_bus, &bus_data);
+  gst_bus_remove_signal_watch(finished_bus);
+  gst_object_unref(finished_bus);
+  handlers = {};
   gst_element_set_state(pipeline.get(), GST_STATE_PAUSED);
   gst_element_set_state(pipeline.get(), GST_STATE_READY);
   gst_element_set_state(pipeline.get(), GST_STATE_NULL);

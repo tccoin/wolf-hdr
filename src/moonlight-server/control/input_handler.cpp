@@ -58,7 +58,8 @@ void bind_joypad_feedback(events::JoypadTypes &joypad,
     std::string plaintext = {(char *)&rumble_pkt, sizeof(rumble_pkt)};
     const auto sent = encrypt_and_send(plaintext, aes_key, connected_client);
     logs::log(logs::debug,
-              "[ADAPTIVE_TRIGGER] controller={} flags={} left_type={} right_type={} left_data={} right_data={} send_queued={}",
+              "[ADAPTIVE_TRIGGER] controller={} flags={} left_type={} right_type={} left_data={} right_data={} "
+              "send_queued={}",
               controller_number,
               effect.event_flags,
               effect.type_left,
@@ -413,6 +414,18 @@ void keyboard_key(const KEYBOARD_PACKET &pkt, events::StreamSession &session) {
     return;
   }
 
+  std::unique_lock modifier_lock(session.keyboard_modifiers->mutex);
+  const auto emit_key = [&](unsigned int key, bool pressed) {
+    std::visit(
+        [&](auto &keyboard) {
+          if (pressed)
+            keyboard.press(key);
+          else
+            keyboard.release(key);
+        },
+        session.keyboard->value());
+  };
+
   if (pkt.type == KEY_PRESS) {
     int wolf_ui_combo_pressed = 0;
     if (pkt.modifiers & KEYBOARD_MODIFIERS::SHIFT && moonlight_key != M_SHIFT)
@@ -428,13 +441,8 @@ void keyboard_key(const KEYBOARD_PACKET &pkt, events::StreamSession &session) {
     const bool stop_lobby_combo = (wolf_ui_combo_pressed == 3 && moonlight_key == 0x41);
     if (wolf_ui_combo || stop_lobby_combo) {
       // Ensure modifiers are released before we return to overlay
-      std::visit(
-          [](auto &keyboard) {
-            keyboard.release(M_SHIFT);
-            keyboard.release(M_CTRL);
-            keyboard.release(M_ALT);
-          },
-          session.keyboard->value());
+      release_keyboard_modifiers(*session.keyboard_modifiers, emit_key);
+      modifier_lock.unlock(); // Lobby handlers replace the keyboard synchronously.
       if (stop_lobby_combo) {
         session.event_bus->fire_event(immer::box<events::ClientStopLobbyComboEvent>{
             events::ClientStopLobbyComboEvent{.session_id = session.session_id}});
@@ -444,33 +452,12 @@ void keyboard_key(const KEYBOARD_PACKET &pkt, events::StreamSession &session) {
       }
       return;
     }
-
-    // Press the virtual modifiers
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::SHIFT && moonlight_key != M_SHIFT)
-      std::visit([](auto &keyboard) { keyboard.press(M_SHIFT); }, session.keyboard->value());
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::CTRL && moonlight_key != M_CTRL)
-      std::visit([](auto &keyboard) { keyboard.press(M_CTRL); }, session.keyboard->value());
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::ALT && moonlight_key != M_ALT)
-      std::visit([](auto &keyboard) { keyboard.press(M_ALT); }, session.keyboard->value());
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::META && moonlight_key != M_META)
-      std::visit([](auto &keyboard) { keyboard.press(M_META); }, session.keyboard->value());
-
-    // Press the actual key
-    std::visit([moonlight_key](auto &keyboard) { keyboard.press(moonlight_key); }, session.keyboard->value());
-
-    // Release the virtual modifiers
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::SHIFT && moonlight_key != M_SHIFT)
-      std::visit([](auto &keyboard) { keyboard.release(M_SHIFT); }, session.keyboard->value());
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::CTRL && moonlight_key != M_CTRL)
-      std::visit([](auto &keyboard) { keyboard.release(M_CTRL); }, session.keyboard->value());
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::ALT && moonlight_key != M_ALT)
-      std::visit([](auto &keyboard) { keyboard.release(M_ALT); }, session.keyboard->value());
-    if (pkt.modifiers & KEYBOARD_MODIFIERS::META && moonlight_key != M_META)
-      std::visit([](auto &keyboard) { keyboard.release(M_META); }, session.keyboard->value());
-
-  } else {
-    std::visit([moonlight_key](auto &keyboard) { keyboard.release(moonlight_key); }, session.keyboard->value());
   }
+  keyboard_modifier_event(*session.keyboard_modifiers,
+                          moonlight_key,
+                          pkt.type == KEY_PRESS,
+                          static_cast<unsigned char>(pkt.modifiers),
+                          emit_key);
 }
 
 void utf8_text(const UTF8_TEXT_PACKET &pkt, events::StreamSession &session) {

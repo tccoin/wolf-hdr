@@ -3,8 +3,28 @@
 
 using Catch::Matchers::Equals;
 
+#include <helpers/keyboard_modifiers.hpp>
 #include <moonlight/control.hpp>
 using namespace moonlight::control;
+
+TEST_CASE("Held keyboard modifiers survive movement keys", "[control][keyboard]") {
+  using namespace wolf::core::input;
+  using Edge = std::pair<unsigned int, bool>;
+  for (unsigned int modifier : {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C}) {
+    KeyboardModifiers state;
+    std::vector<Edge> edges;
+    auto emit = [&](unsigned int key, bool down) { edges.emplace_back(key, down); };
+    const auto flags = modifier_flag(modifier);
+    keyboard_modifier_event(state, modifier, true, flags, emit);
+    keyboard_modifier_event(state, 0x57, true, flags, emit);
+    keyboard_modifier_event(state, 0x57, false, flags, emit);
+    REQUIRE((edges == std::vector<Edge>{{modifier, true}, {0x57, true}, {0x57, false}}));
+    keyboard_modifier_event(state, modifier, false, 0, emit);
+    REQUIRE(edges.back() == Edge(modifier, false));
+    REQUIRE(state.physical.empty());
+    REQUIRE(state.synthetic.empty());
+  }
+}
 
 static std::string to_string(const ControlEncryptedPacket &packet) {
   return {(char *)&packet, packet.full_size()};

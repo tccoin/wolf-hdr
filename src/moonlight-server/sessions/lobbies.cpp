@@ -13,6 +13,25 @@ namespace wolf::core::sessions {
 
 namespace {
 
+// Switching an interpipesrc is asynchronous: setting its `listen-to` property
+// returns before the source task has attached to the new producer.  A single
+// IDR request issued immediately after the switch can therefore be consumed by
+// the old producer.  This was mostly invisible with one lobby member because
+// Moonlight's initial handshake also requests a keyframe, but a second member
+// joins with an already-running RTP pipeline and could remain on its last
+// frame indefinitely.  Keep the immediate request for normal hand-offs and
+// issue one bounded follow-up after the new producer has attached.
+void request_idr_after_producer_switch(const std::shared_ptr<events::EventBusType> &event_bus,
+                                       const std::size_t session_id) {
+  event_bus->fire_event(immer::box<events::IDRRequestEvent>{events::IDRRequestEvent{.session_id = session_id}});
+
+  std::thread([event_bus, session_id]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    logs::log(logs::debug, "[GSTREAMER] Forcing post-switch IDR for session {}", session_id);
+    event_bus->fire_event(immer::box<events::IDRRequestEvent>{events::IDRRequestEvent{.session_id = session_id}});
+  }).detach();
+}
+
 void schedule_single_player_cleanup(const std::shared_ptr<events::EventBusType> &event_bus,
                                     const std::shared_ptr<immer::atom<immer::vector<events::Lobby>>> &lobbies,
                                     const std::chrono::seconds grace_period,
@@ -73,7 +92,8 @@ void leave_lobby(const std::shared_ptr<events::EventBusType> &ev_bus,
   // Switch over mouse and keyboard to use the original session wayland server
   auto wl_state = session.wayland_display->load();
   session.mouse->emplace(virtual_display::WaylandMouse(wl_state));
-  session.keyboard->emplace(virtual_display::WaylandKeyboard(wl_state));
+  input::replace_keyboard(*session.keyboard_modifiers,
+                          [&] { session.keyboard->emplace(virtual_display::WaylandKeyboard(wl_state)); });
   session.touch_screen->emplace(virtual_display::WaylandTouchScreen(wl_state));
 
   // Switch over all joypads present in the lobby back into the original session
@@ -100,9 +120,9 @@ void leave_lobby(const std::shared_ptr<events::EventBusType> &ev_bus,
   ev_bus->fire_event(immer::box<events::SwitchStreamProducerEvents>{
       events::SwitchStreamProducerEvents{.session_id = session.session_id,
                                          .interpipe_src_id = std::to_string(session.session_id)}});
-  // A producer hand-off changes the encoded frame-reference chain. Force a
-  // keyframe so Moonlight does not continue displaying the last KDE frame.
-  ev_bus->fire_event(immer::box<events::IDRRequestEvent>{events::IDRRequestEvent{.session_id = session.session_id}});
+  // A producer hand-off changes the encoded frame-reference chain.  The
+  // follow-up request is required when the client pipeline is already live.
+  request_idr_after_producer_switch(ev_bus, session.session_id);
 
   if (lobby.connected_sessions->load()->size() == 0) {
     if (!lobby.multi_user) {
@@ -271,7 +291,6 @@ setup_lobbies_handlers(const immer::box<state::AppState> &app_state,
                 lobby_settings->on_setup_over.get()->set_value(true);
               });
         }
-
       }));
 
   // When a Moonlight client joins a lobby
@@ -332,7 +351,8 @@ setup_lobbies_handlers(const immer::box<state::AppState> &app_state,
         // switch mouse and keyboard in session to use the lobby wayland server
         auto wl_state = lobby->wayland_display->load();
         session->mouse->emplace(virtual_display::WaylandMouse(wl_state));
-        session->keyboard->emplace(virtual_display::WaylandKeyboard(wl_state));
+        input::replace_keyboard(*session->keyboard_modifiers,
+                                [&] { session->keyboard->emplace(virtual_display::WaylandKeyboard(wl_state)); });
         session->touch_screen->emplace(virtual_display::WaylandTouchScreen(wl_state));
 
         // Switch over all joypads present in the session into the lobby
@@ -374,8 +394,7 @@ setup_lobbies_handlers(const immer::box<state::AppState> &app_state,
         // Switch audio/video gstreamer stream producers
         app_state->event_bus->fire_event(immer::box<events::SwitchStreamProducerEvents>{
             events::SwitchStreamProducerEvents{.session_id = session->session_id, .interpipe_src_id = lobby->id}});
-        app_state->event_bus->fire_event(
-            immer::box<events::IDRRequestEvent>{events::IDRRequestEvent{.session_id = session->session_id}});
+        request_idr_after_producer_switch(app_state->event_bus, session->session_id);
         join_lobby_event->error_message.get()->set_value("");
       }));
 
@@ -537,16 +556,20 @@ setup_lobbies_handlers(const immer::box<state::AppState> &app_state,
       [=](const immer::box<events::ClientStopLobbyComboEvent> &event) {
         const auto lobbies = app_state->lobbies->load();
         if (const auto lobby = state::get_lobby_by_connected_session(lobbies, std::to_string(event->session_id))) {
-          logs::log(logs::info, "Detected explicit stream stop for session {}; stopping lobby {}", event->session_id, lobby->id);
+          logs::log(logs::info,
+                    "Detected explicit stream stop for session {}; stopping lobby {}",
+                    event->session_id,
+                    lobby->id);
           app_state->event_bus->fire_event(
               immer::box<events::StopLobbyEvent>{events::StopLobbyEvent{.lobby_id = lobby->id}});
         }
         app_state->event_bus->fire_event(
             immer::box<events::StopStreamEvent>{events::StopStreamEvent{.session_id = event->session_id}});
-        app_state->running_sessions->update([session_id = event->session_id](const immer::vector<events::StreamSession> &sessions) {
-          const auto session = state::get_session_by_id(sessions, session_id);
-          return session ? state::remove_session(sessions, session.value()) : sessions;
-        });
+        app_state->running_sessions->update(
+            [session_id = event->session_id](const immer::vector<events::StreamSession> &sessions) {
+              const auto session = state::get_session_by_id(sessions, session_id);
+              return session ? state::remove_session(sessions, session.value()) : sessions;
+            });
       }));
 
   return handlers.persistent();

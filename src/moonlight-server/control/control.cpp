@@ -471,6 +471,17 @@ void run_control(int port,
           discard_pending_packets_for_peer(event.peer);
           haptic_test_probes.erase(event.peer);
           connected_clients.update([peer = event.peer](const enet_clients_map &m) { return m.erase(peer); });
+          // Retain the game/device group, not the disconnected RTP encoders.
+          // A delayed disconnect from the previous control generation must
+          // never stop the transport created by a newer /resume handshake.
+          {
+            const auto current_session =
+                state::get_session_by_id(running_sessions->load().get(), client_session->session_id);
+            if (current_session && current_session->enet_secret_payload == client_session->enet_secret_payload) {
+              event_bus->fire_event(immer::box<StopClientTransportEvent>(
+                  StopClientTransportEvent{.session_id = client_session->session_id}));
+            }
+          }
           // An ENet disconnect is a transport interruption, not an explicit
           // request to leave the running app.  Leaving the lobby here sends
           // udev remove events into the game sandbox.  ScePad/Wwise games

@@ -502,6 +502,12 @@ void resume(const std::shared_ptr<typename SimpleWeb::Server<SimpleWeb::HTTPS>::
     // successful resume makes its delayed cleanup stale before it can tear
     // down the live game or its virtual DualSense/ScePad device group.
     detail::cancel_reconnect_grace(old_session->session_id);
+    // Network loss does not necessarily produce /cancel or an ENet
+    // disconnect before the next RTSP setup. Retire residual consumers before
+    // publishing the replacement keys/endpoints, while keeping the lobby and
+    // its persistent input devices alive.
+    state->event_bus->fire_event(immer::box<events::StopClientTransportEvent>(
+        events::StopClientTransportEvent{.session_id = old_session->session_id}));
     auto new_session =
         create_run_session(request->parse_query_string(), client_ip, current_client, state, *old_session->app);
     const bool session_is_in_live_lobby =
@@ -525,6 +531,7 @@ void resume(const std::shared_ptr<typename SimpleWeb::Server<SimpleWeb::HTTPS>::
       new_session->pen_tablet = std::move(old_session->pen_tablet);
       new_session->touch_screen = std::move(old_session->touch_screen);
       new_session->runner_active = old_session->runner_active;
+      new_session->producer_lifecycle = old_session->producer_lifecycle;
 
       state->running_sessions->update([&old_session, new_session](const immer::vector<events::StreamSession> ses_v) {
         return state::remove_session(ses_v, old_session.value()).push_back(*new_session);
@@ -550,6 +557,16 @@ void resume(const std::shared_ptr<typename SimpleWeb::Server<SimpleWeb::HTTPS>::
       // generations intentionally share the stable Moonlight client session id.
       state->event_bus->fire_event(
           immer::box<events::StopStreamEvent>(events::StopStreamEvent{.session_id = old_session->session_id}));
+      // EOS is asynchronous. Starting a same-ID producer immediately can
+      // register against the old global interpipe node and render forever
+      // into a producer that no listener can discover.
+      if (!old_session->producer_lifecycle->wait_stopped(std::chrono::seconds(5))) {
+        logs::log(logs::error,
+                  "[HTTP] Producer shutdown timed out for session {}; refusing duplicate nodes",
+                  old_session->session_id);
+        server_error<SimpleWeb::HTTPS>(response);
+        return;
+      }
       state->running_sessions->update([&old_session, new_session](const immer::vector<events::StreamSession> &ses_v) {
         return state::remove_session(ses_v, old_session.value()).push_back(*new_session);
       });
