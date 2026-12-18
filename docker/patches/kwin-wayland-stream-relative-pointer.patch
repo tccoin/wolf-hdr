@@ -1,0 +1,61 @@
+diff --git a/src/backends/wayland/wayland_backend.cpp b/src/backends/wayland/wayland_backend.cpp
+--- a/src/backends/wayland/wayland_backend.cpp
++++ b/src/backends/wayland/wayland_backend.cpp
+@@ -12,3 +12,4 @@
+ #include "core/drmdevice.h"
+ #include "input.h"
++#include "pointer_input.h"
+ #include "wayland-client/linuxdmabuf.h"
+@@ -105,2 +106,7 @@
+     connect(pointer, &Pointer::motion, this, [this](const QPointF &relativeToSurface, quint32 time) {
++        if (qEnvironmentVariableIntValue("KWIN_WAYLAND_STREAM_RELATIVE_POINTER") == 1
++            && (m_seat->backend()->pointerLocked() || (input() && input()->pointer()->isConstrained()))) {
++            // The same physical movement also arrives on relative_pointer.
++            return;
++        }
+         WaylandOutput *output = m_seat->backend()->findOutput(m_pointer->enteredSurface());
+@@ -182,2 +188,8 @@
+     connect(relativePointer, &RelativePointer::relativeMotion, this, [this](const QSizeF &delta, const QSizeF &deltaNonAccelerated, quint64 timestamp) {
++        if (qEnvironmentVariableIntValue("KWIN_WAYLAND_STREAM_RELATIVE_POINTER") == 1
++            && !m_seat->backend()->pointerLocked()
++            && !(input() && input()->pointer()->isConstrained())) {
++            // Menus/desktops retain absolute coordinates, without double motion.
++            return;
++        }
+         Q_EMIT pointerMotion(sizeToPoint(delta), sizeToPoint(deltaNonAccelerated), std::chrono::microseconds(timestamp), this);
+@@ -355,2 +367,5 @@
+     Q_EMIT deviceAdded(m_pointerDevice.get());
++    if (qEnvironmentVariableIntValue("KWIN_WAYLAND_STREAM_RELATIVE_POINTER") == 1) {
++        createRelativePointer();
++    }
+ }
+@@ -370,3 +385,6 @@
+ void WaylandSeat::createRelativePointer()
+ {
++    if (m_relativePointerDevice || !m_pointerDevice) {
++        return;
++    }
+     KWayland::Client::RelativePointerManager *manager = m_backend->display()->relativePointerManager();
+@@ -455,6 +473,7 @@
+     connect(this, &WaylandBackend::pointerLockChanged, this, [this](bool locked) {
++        m_pointerLocked = locked;
+         if (locked) {
+             m_seat->createRelativePointer();
+-        } else {
++        } else if (qEnvironmentVariableIntValue("KWIN_WAYLAND_STREAM_RELATIVE_POINTER") != 1) {
+             m_seat->destroyRelativePointer();
+         }
+diff --git a/src/backends/wayland/wayland_backend.h b/src/backends/wayland/wayland_backend.h
+--- a/src/backends/wayland/wayland_backend.h
++++ b/src/backends/wayland/wayland_backend.h
+@@ -230,1 +230,6 @@
+     void togglePointerLock();
++    bool pointerLocked() const
++    {
++        return m_pointerLocked;
++    }
++
+@@ -260,2 +265,3 @@
+     bool m_pointerLockRequested = false;
++    bool m_pointerLocked = false;
+     std::unique_ptr<DrmDevice> m_drmDevice;

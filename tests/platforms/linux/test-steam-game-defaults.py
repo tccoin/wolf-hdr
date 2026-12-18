@@ -79,6 +79,24 @@ class SteamGameDefaults(unittest.TestCase):
         self.assertEqual(count, 4)  # three games plus the stale component entry
         self.assertIn('"LaunchOptions" "--not-installed"', self.config.read_text())
 
+    def test_repairs_corrupted_suffix_without_losing_saved_user_options(self):
+        app_id = '10'
+        state_key = f'{self.config}:{app_id}'
+        original = '--keep-this-option'
+        wrapped = defaults.wrapper_option(app_id, original)
+        corrupted = wrapped + ' WINEDLLOVERRIDES="winmm=n,b" ' + defaults.wrapper_option(app_id, '')
+        text = self.config.read_text().replace('"LaunchOptions" "--preserve-me"',
+                                                f'"LaunchOptions" {defaults.quote(corrupted)}')
+        self.config.write_text(text)
+        state = {'version': defaults.STATE_VERSION, 'original': {state_key: original}}
+
+        changed, count = defaults.reconcile(self.config, defaults.installed_game_ids(self.steam), state)
+
+        self.assertTrue(changed)
+        self.assertEqual(count, 3)  # app 10 repaired; apps 20 and 40 added
+        self.assertIn(f'"LaunchOptions" "{wrapped}"', self.config.read_text())
+        self.assertNotIn('WINEDLLOVERRIDES', self.config.read_text())
+
     def test_state_requires_known_format(self):
         path = defaults.state_path(self.steam)
         path.write_text(json.dumps({'version': 99, 'original': {}}))

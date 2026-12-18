@@ -9,6 +9,47 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class DesktopLaunchers(unittest.TestCase):
+    def test_steam_virtual_input_publisher_starts_before_privilege_drop(self):
+        entry = (ROOT / 'docker/wolf-selkies-kwin-entrypoint.sh').read_text()
+        self.assertLess(entry.index('steam-input-hotplug.py'), entry.index('exec runuser'))
+        self.assertIn('WOLF_STEAM_INPUT_HOTPLUG:-1', entry)
+        self.assertIn('COPY docker/steam-input-hotplug.py', (ROOT / 'docker/kde-hdr.Dockerfile').read_text())
+        publisher = (ROOT / 'docker/steam-input-hotplug.py').read_text()
+        self.assertIn('UI_GET_SYSNAME', publisher)
+        self.assertIn('SYS_PIDFD_GETFD', publisher)
+
+    def test_big_picture_performance_overlay_uses_mangoapp(self):
+        dockerfile = (ROOT / 'docker/kde-hdr.Dockerfile').read_text()
+        self.assertIn('pipewire mangoapp mangohud', dockerfile)
+        self.assertIn('-Dmangoapp=true -Dwith_nvml=enabled', dockerfile)
+        self.assertIn('COPY --from=mangoapp-build', dockerfile)
+        launcher = (ROOT / 'docker/wolf-kde-steam.sh').read_text()
+        self.assertIn('gamescope_debug_focus_args+=(--mangoapp)', launcher)
+        self.assertIn('-r "${GAMESCOPE_REFRESH:-60}"', launcher)
+        subprocess.run(['bash', '-n', str(ROOT / 'docker/wolf-kde-steam.sh')], check=True)
+
+    def test_reconnect_keeps_consumer_identity_and_waits_for_old_producers(self):
+        streaming = (ROOT / 'src/moonlight-server/streaming/streaming.cpp').read_text()
+        self.assertNotIn('fmt::arg("session_id", initial_producer_id)', streaming)
+        self.assertEqual(2, streaming.count('bind_initial_interpipe_producer(pipeline.get()'))
+        endpoints = (ROOT / 'src/moonlight-server/rest/endpoints.hpp').read_text()
+        self.assertIn('new_session->producer_lifecycle = old_session->producer_lifecycle;', endpoints)
+        barrier = endpoints.index('old_session->producer_lifecycle->wait_stopped')
+        self.assertLess(barrier, endpoints.index('fire_event(immer::box<events::StreamSession>(*new_session))', barrier))
+        source = (ROOT / 'src/moonlight-server/sessions/moonlight.cpp').read_text()
+        self.assertEqual(2, source.count('producer_done = session->producer_lifecycle->begin()'))
+        runner = (ROOT / 'src/moonlight-server/streaming/streaming.hpp').read_text()
+        self.assertIn('gst_bus_remove_signal_watch(finished_bus)', runner)
+        self.assertIn('handlers = {};', runner)
+
+    def test_nvidia_ngx_wine_dlls_are_installed_for_proton_discovery(self):
+        dockerfile = (ROOT / 'docker/kde-hdr.Dockerfile').read_text()
+        self.assertIn('for dll in _nvngx.dll nvngx.dll; do', dockerfile)
+        self.assertIn('"$work/${package}/${dll}"', dockerfile)
+        self.assertIn('"/usr/lib/x86_64-linux-gnu/nvidia/wine/${dll}"', dockerfile)
+        self.assertLess(dockerfile.index('sha256sum -c'),
+                        dockerfile.index('for dll in _nvngx.dll nvngx.dll; do'))
+
     def test_kde_entrypoint_has_valid_shell_syntax(self):
         subprocess.run(
             ['bash', '-n', str(ROOT / 'docker/wolf-selkies-kwin-entrypoint.sh')],
@@ -103,6 +144,8 @@ class DesktopLaunchers(unittest.TestCase):
         disconnect_case = control[disconnect_start:receive_start]
         self.assertIn('preserving session {} and its virtual devices across client reconnect', disconnect_case)
         self.assertIn('discard_pending_packets_for_peer(event.peer);', disconnect_case)
+        self.assertIn('StopClientTransportEvent', disconnect_case)
+        self.assertIn('current_session->enet_secret_payload == client_session->enet_secret_payload', disconnect_case)
         self.assertNotIn('immer::box<PauseStreamEvent>', disconnect_case)
         self.assertIn('std::erase_if(pending_packets', control)
         self.assertIn('ClientStopLobbyComboEvent', input_handler)
@@ -129,6 +172,11 @@ class DesktopLaunchers(unittest.TestCase):
                       cancel_case[:cancel_case.index('std::thread(')])
         self.assertIn('Reconnect grace elapsed; stopping abandoned session {}', cancel_case)
         self.assertIn('detail::cancel_reconnect_grace(old_session->session_id)', endpoints)
+        resume_start = endpoints.index('void resume(', endpoints.index('void launch('))
+        resume_case = endpoints[resume_start:cancel_start]
+        self.assertIn('StopClientTransportEvent', resume_case)
+        self.assertLess(resume_case.index('StopClientTransportEvent'),
+                        resume_case.index('create_run_session('))
 
         streaming = (ROOT / 'src/moonlight-server/streaming/streaming.cpp').read_text()
         self.assertEqual(4, streaming.count('StopClientTransportEvent'))
@@ -180,7 +228,8 @@ class DesktopLaunchers(unittest.TestCase):
     def test_desktop_steam_installs_global_game_defaults_only_before_start(self):
         steam = (ROOT / 'docker/wolf-kde-steam.sh').read_text()
         install = steam.index('steam-game-defaults.py')
-        self.assertIn('[ -z "$pid" ] && [ "$requested_mode" != big-picture ]', steam)
+        self.assertIn('if [ -z "$pid" ]; then', steam)
+        self.assertNotIn('[ "$requested_mode" != big-picture ]', steam)
         self.assertLess(steam.index('if [ "$return_to_desktop" = 1 ]'), install)
         self.assertLess(install, steam.index('forward_existing()'))
         game = (ROOT / 'docker/wolf-steam-game.sh').read_text()
@@ -191,6 +240,7 @@ class DesktopLaunchers(unittest.TestCase):
         self.assertIn('game_appid="${2}"', game)
         self.assertNotIn('nodxr', game)
         self.assertIn('export PROTON_ENABLE_NVAPI=1', game)
+        self.assertIn('winmm=n,b', game)
         self.assertIn('export PROTON_ENABLE_NGX_UPDATER=1', game)
         self.assertIn('export DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE=on', game)
         self.assertIn('export DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE=on', game)
@@ -251,12 +301,26 @@ class DesktopLaunchers(unittest.TestCase):
         self.assertIn('m_bConstrained = !!pConstraint;', patch)
         self.assertNotIn('+\t\tm_bConstrained = false;', patch)
 
+    def test_nested_kwin_subscribes_to_relative_pointer_without_permanent_grab(self):
+        entry = (ROOT / 'docker/wolf-selkies-kwin-entrypoint.sh').read_text()
+        patch = (ROOT / 'docker/patches/kwin-wayland-stream-relative-pointer.patch').read_text()
+        dockerfile = (ROOT / 'docker/kde-hdr.Dockerfile').read_text()
+        self.assertIn('KWIN_WAYLAND_STREAM_RELATIVE_POINTER:-1', entry)
+        self.assertIn('stream-relative-pointer', dockerfile)
+        self.assertIn('m_relativePointerDevice || !m_pointerDevice', patch)
+        self.assertIn('input()->pointer()->isConstrained()', patch)
+        self.assertIn('m_pointerLocked = locked;', patch)
+        self.assertIn('else if (qEnvironmentVariableIntValue("KWIN_WAYLAND_STREAM_RELATIVE_POINTER") != 1)', patch)
+        self.assertNotIn('+        m_seat->backend()->togglePointerLock();', patch)
+
     def test_desktop_session_preserves_steam_input_reconnect_and_overlay(self):
         steam = (ROOT / 'docker/wolf-kde-steam.sh').read_text()
         big_picture = steam[steam.index('if [ "$WOLF_KDE_STEAM_MODE" = big-picture ]'):]
         self.assertIn('export GAMESCOPE_WSI_OVERLAY_BOOTSTRAP=1', big_picture)
         self.assertIn('/usr/games/gamescope "${gamescope_debug_focus_args[@]}" --backend wayland -e -f --hdr-enabled', big_picture)
         self.assertIn('WOLF_KDE_GAMESCOPE_DEBUG_FOCUS', big_picture)
+        self.assertIn('WOLF_KDE_GAMESCOPE_FORCE_GRAB_CURSOR:-0', big_picture)
+        self.assertIn('gamescope_debug_focus_args+=(--force-grab-cursor)', big_picture)
 
         entrypoint = (ROOT / 'docker/wolf-selkies-kwin-entrypoint.sh').read_text()
         self.assertIn('if [ -c /dev/uinput ]; then', entrypoint)

@@ -1,0 +1,105 @@
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 54e4efc..17182af 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -1873,7 +1873,21 @@ void CVulkanCmdBuffer::copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::R
+ 		},
+ 	};
+ 
+-	m_device->vk.CmdCopyImage(m_cmdBuffer, src->vkImage(), VK_IMAGE_LAYOUT_GENERAL, dst->vkImage(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++	if (src->isYcbcr() && dst->isYcbcr())
++	{
++		// NV12 copies address each plane separately; COLOR is not a copy aspect
++		// for a multi-planar image. The chroma plane has half the dimensions.
++		region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
++		region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
++		VkImageCopy regions[2] = { region, region };
++		regions[1].srcSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
++		regions[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
++		regions[1].extent.width /= 2;
++		regions[1].extent.height /= 2;
++		m_device->vk.CmdCopyImage(m_cmdBuffer, src->vkImage(), VK_IMAGE_LAYOUT_GENERAL, dst->vkImage(), VK_IMAGE_LAYOUT_GENERAL, 2, regions);
++	}
++	else
++		m_device->vk.CmdCopyImage(m_cmdBuffer, src->vkImage(), VK_IMAGE_LAYOUT_GENERAL, dst->vkImage(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+ 
+ 	markDirty(dst.get());
+ 	m_textureRefs.emplace_back(std::move(src));
+@@ -3721,7 +3735,7 @@ void vulkan_garbage_collect( void )
+ 	g_device.garbageCollect();
+ }
+ 
+-static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace )
++static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace, bool mappable = true )
+ {
+ 	for (auto& pTexture : pool)
+ 	{
+@@ -3739,7 +3753,8 @@ static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_
+ 			pTexture = new CVulkanTexture();
+ 
+ 			CVulkanTexture::createFlags textureFlags;
+-			textureFlags.bMappable = true;
++			textureFlags.bMappable = mappable;
++			textureFlags.bTransferSrc = !mappable;
+ 			textureFlags.bTransferDst = true;
+ 			textureFlags.bStorage = true;
+ 			textureFlags.bSampled = true; // required for RGB-to-NV12 shader to sample this texture
+@@ -3776,7 +3791,10 @@ gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width,
+ 
+ gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace)
+ {
+-	auto texture = acquire_pooled_texture(g_output.pCaptureTextures, width, height, exportable, drmFormat, colorspace);
++	// Capture intermediates are written and sampled only by GPU shaders.
++	// Host-cached linear memory makes both passes cross PCIe on discrete GPUs.
++	// Keep the final PipeWire/readback image mappable, not this scratch image.
++	auto texture = acquire_pooled_texture(g_output.pCaptureTextures, width, height, exportable, drmFormat, colorspace, false);
+ 	if (!texture)
+ 		vk_log.errorf("Unable to acquire capture texture. Out of textures.");
+ 	return texture;
+@@ -3788,11 +3806,11 @@ uint32_t vulkan_get_rgb10_capture_format( void )
+ {
+ 	static uint32_t s_uFormat = []()
+ 	{
+-		// Pooled capture textures are mappable, hence linear-tiled.
++		// Screenshot readback uses linear tiling; GPU capture scratch uses optimal.
+ 		VkFormatProperties props;
+ 		g_device.vk.GetPhysicalDeviceFormatProperties( g_device.physDev(), VK_FORMAT_A2R10G10B10_UNORM_PACK32, &props );
+ 		constexpr VkFormatFeatureFlags uNeeded = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+-		if ( ( props.linearTilingFeatures & uNeeded ) == uNeeded )
++		if ( ( props.linearTilingFeatures & props.optimalTilingFeatures & uNeeded ) == uNeeded )
+ 			return DRM_FORMAT_XRGB2101010;
+ 
+ 		vk_log.infof( "XRGB2101010 lacks linear storage/sampled support, capturing as XBGR2101010" );
+@@ -4095,6 +4113,15 @@ std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo,
+ 
+ 	if ( pYUVOutTexture != nullptr )
+ 	{
++		// Convert into device-local memory, then perform one bulk readback.
++		// Shader stores into host-cached PipeWire memory serialize the compositor
++		// on discrete GPUs, even though the NVENC encoder itself is hardware.
++		auto pYUVScratch = vulkan_acquire_capture_texture(
++			pYUVOutTexture->width(), pYUVOutTexture->height(), false,
++			pYUVOutTexture->drmFormat(), pYUVOutTexture->streamColorspace());
++		if (!pYUVScratch)
++			return std::nullopt;
++
+ 		float scale = (float)pScreenshotTexture->width() / pYUVOutTexture->width();
+ 
+ 		CaptureConvertBlitData_t constants( scale, colorspace_to_conversion_from_srgb_matrix( pYUVOutTexture->streamColorspace() ) );
+@@ -4114,7 +4141,7 @@ std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo,
+ 		{
+ 			cmdBuffer->bindTexture(i, nullptr);
+ 		}
+-		cmdBuffer->bindTarget(pYUVOutTexture);
++		cmdBuffer->bindTarget(pYUVScratch);
+ 
+ 		const int pixelsPerGroup = 8;
+ 
+@@ -4122,6 +4149,7 @@ std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo,
+ 		const int dispatchSize = pixelsPerGroup * 2;
+ 
+ 		cmdBuffer->dispatch(div_roundup(pYUVOutTexture->width(), dispatchSize), div_roundup(pYUVOutTexture->height(), dispatchSize));
++		cmdBuffer->copyImage(pYUVScratch, pYUVOutTexture);
+ 	}
+ 
+ 	uint64_t sequence = g_device.submit(std::move(cmdBuffer));

@@ -10,6 +10,28 @@ fi
 game_appid="${2}"
 shift 3
 
+# Restore the selected tool's sealed WineBus only while it is not in use.
+# A prefix's driver symlink must not silently leave 64-bit WineBus unpatched.
+if [ -r /usr/local/share/wolf/proton-scepad-integrity.py ]; then
+  python3 /usr/local/share/wolf/proton-scepad-integrity.py "$@" || true
+fi
+
+# Proton reads this Wine setting at startup. Set the selected tool's template
+# too, so a game's first launch inherits it before its prefix is created.
+# This applies equally to desktop Steam and Big Picture; native games skip it.
+if [ -r /usr/local/share/wolf/steam-mouse-defaults.py ]; then
+  python3 /usr/local/share/wolf/steam-mouse-defaults.py "$@" || true
+fi
+
+# Some games read native Sony HID reports even while Steam owns Overlay focus.
+# Filter only the game's input reads, never Steam's controller or HID output.
+# Enable for every Steam title; unrecognized controller reports pass through.
+if [[ "${WOLF_NATIVE_HID_OVERLAY_GATE:-1}" != 0 &&
+      -r /usr/local/lib/wolf-native-hid-overlay.so ]]; then
+  export WOLF_NATIVE_HID_OVERLAY_GATE=1
+  export LD_PRELOAD="/usr/local/lib/wolf-native-hid-overlay.so${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+
 # Steam's pressure-vessel runtime builds a private /dev for Proton. Wolf has
 # already scoped the session's evdev/hidraw nodes to this app container, but
 # without forwarding them once more here native Windows gamepad APIs cannot
@@ -31,6 +53,10 @@ fi
 # Prefer that transport for every Proton game: a local PipeWire/ALSA endpoint
 # would bypass the streaming server and therefore never reach Moonlight.
 export WOLF_SCEPAD_FORCE_PULSE=1
+# Some Proton variants default to native PipeWire, which is local to KDE and
+# bypasses Wolf's Pulse server for both game sound and controller audio.
+export PROTON_USE_PIPEWIRE=0
+export WINE_AUDIO_DRIVER=pulse
 # Expose Sony's non-event ScePad capability to every Proton title.  The Wine
 # patch above keeps its four-channel feedback stream on Wolf's Pulse sink, so
 # it remains routable to Moonlight instead of being sent to a host-local ALSA
@@ -44,6 +70,10 @@ export PROTON_SONY_WINDOWS_DEVICE_NAMES=1
 # ships Streamline plugin DLLs, but the captured launch did not load any NGX
 # implementation DLL. Do not mask DXR here: ray tracing must remain selectable.
 if [[ "$game_appid" == 3669870 ]]; then
+  # CRMod Loader is deployed as the game's native winmm.dll. Proton otherwise
+  # selects its built-in implementation, so the loader never sees CONTROL's
+  # process and its mods remain inert despite their enabled config files.
+  export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}winmm=n,b"
   # CONTROL requests Sony's four-channel ScePad endpoint.  Keep the route in
   # the wrapper rather than Steam LaunchOptions: Steam's global HDR defaults
   # reconcile LaunchOptions before startup and would otherwise append these
@@ -72,7 +102,9 @@ if [[ "$game_appid" == 3669870 ]]; then
   export DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE=on
   export DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE=on
   export DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_latest
-  export DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_latest
+  # Let the game/driver choose RR's default model. A forced latest preset
+  # changes the reconstruction path and may affect edge stability.
+  unset DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION
 fi
 
 # Big Picture already owns a fullscreen HDR Gamescope. Do not nest another

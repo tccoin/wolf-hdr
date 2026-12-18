@@ -166,9 +166,21 @@ def reconcile(config: Path, app_ids: set[str], state: dict) -> tuple[bool, int]:
                 updated += 1
             continue
         configured.add(app.key)
-        expected = wrapper_option(app.key, original)
         if original.startswith(f'{WRAPPER} --appid {app.key} -- %command%'):
+            # Steam or another settings writer can append an extra wrapper or
+            # environment assignments after %command%.  That places them in
+            # the game's argv (and can recursively launch this wrapper) instead
+            # of restoring the user's original options.  Our state file is the
+            # authoritative pre-wrapper value, so reconcile drift back to it.
+            if state_key not in state['original']:
+                continue
+            expected = wrapper_option(app.key, state['original'][state_key])
+            if original == expected:
+                continue
+            replacements.append((existing.value_start, existing.value_end, quote(expected)))
+            updated += 1
             continue
+        expected = wrapper_option(app.key, original)
         state['original'].setdefault(state_key, original)
         encoded = quote(expected)
         if existing:

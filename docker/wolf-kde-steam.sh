@@ -4,11 +4,45 @@ set -Eeuo pipefail
 # One entry point for Plasma desktop shortcuts, steam:// URLs, and autostart.
 # The appliance launcher bootstraps ~/.steam/steam; Wolf uses ~/.steam itself.
 export HOME=/home/retro XDG_DATA_HOME=/home/retro/.local/share
+if [ -S "${XDG_RUNTIME_DIR:-}/pipewire-0" ]; then
+  # Use the private KDE capture server, including on a manual Steam restart.
+  # The base image can leave PIPEWIRE_RUNTIME_DIR pointing at another session.
+  export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+fi
 exec >>"$HOME/wolf-selkies-steam.log" 2>&1
 unset DBUS_SYSTEM_BUS_ADDRESS
 # Use the image's root-owned, setuid bubblewrap with the runner's capabilities.
 # The Selkies proot shim cannot satisfy Steam's pressure-vessel requirements.
 export BWRAP=/usr/bin/bwrap
+# Valve restores its own UI wrapper during client verification. Use Steam's
+# runtime-entry override rather than editing any files in the Steam profile.
+# The entry applies Mesa/alpha workarounds inside steamwebhelper only: games
+# retain their NVIDIA Vulkan driver, HDR WSI and native input configuration.
+if [ -x /usr/local/share/wolf/steam-ui-runtime/_v2-entry-point ]; then
+  export STEAM_RUNTIME_STEAMRT=/usr/local/share/wolf/steam-ui-runtime
+fi
+# Steam's Linux recording/export worker is still 32-bit. On NVIDIA systems it
+# dynamically loads CUDA, NVENC and the PTX JIT compiler; the normal container
+# runtime mounts only the 64-bit driver libraries. Steam's launcher overwrites
+# the incoming LD_LIBRARY_PATH, so link the image's driver-version-matched
+# compat32 set into its first persistent 32-bit search directory before start.
+if [ -r /opt/wolf-nvidia-compat32/libcuda.so.1 ] && \
+   [ -r /opt/wolf-nvidia-compat32/libnvidia-encode.so.1 ] && \
+   [ -r /opt/wolf-nvidia-compat32/libnvidia-ptxjitcompiler.so.1 ]; then
+  compat_driver_version="$(cat /opt/wolf-nvidia-compat32/driver-version 2>/dev/null || true)"
+  active_driver_version="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | sed -n '1p' || true)"
+  if [ -n "$compat_driver_version" ] && [ -n "$active_driver_version" ] && \
+     [ "$compat_driver_version" != "$active_driver_version" ]; then
+    echo "[wolf-kde-steam] NVIDIA compat32 ${compat_driver_version} does not match host ${active_driver_version}; not enabling Steam NVENC export" >&2
+  else
+  steam_compat32_dir="$HOME/.steam/ubuntu12_32/steam-runtime/pinned_libs_32"
+  mkdir -p "$steam_compat32_dir"
+  for soname in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ml.so.1 libnvidia-ptxjitcompiler.so.1; do
+    [ -r "/opt/wolf-nvidia-compat32/$soname" ] || continue
+    ln -sfn "/opt/wolf-nvidia-compat32/$soname" "$steam_compat32_dir/$soname"
+  done
+  fi
+fi
 /usr/local/bin/wolf-steam-profile-init
 steam=/home/retro/.steam/steam.sh
 if [ ! -x "$steam" ]; then steam=/home/retro/.steam/steam/steam.sh; fi
@@ -112,11 +146,11 @@ if [ "$return_to_desktop" = 1 ]; then
   exit 0
 fi
 
-# Steam has no global Linux game launch option. Before starting a *desktop*
+# Steam has no global Linux game launch option. Before starting either kind of
 # client, install our default wrapper in the active account's installed-game
 # entries. It preserves custom launch arguments after %command%; never edit a
 # live Steam config, and never alter Big Picture's outer Gamescope session.
-if [ -z "$pid" ] && [ "$requested_mode" != big-picture ]; then
+if [ -z "$pid" ]; then
   if ! python3 /usr/local/share/wolf/steam-game-defaults.py; then
     notify_error "Could not apply Steam HDR game defaults. Steam was not started; inspect wolf-selkies-steam.log."
     exit 1
@@ -181,8 +215,21 @@ if [ "$WOLF_KDE_STEAM_MODE" = big-picture ] && [ "${WOLF_KDE_GAMESCOPE_HDR:-0}" 
   unset PROTON_ENABLE_WAYLAND
   export WAYLAND_DISPLAY=wayland-kde DISPLAY=:0
   gamescope_debug_focus_args=()
+  # Diagnostic opt-in: bypass cursor-visibility-based relative-mode selection.
+  # Keep this off by default until menu/Overlay behaviour is validated.
+  if [ "${WOLF_KDE_GAMESCOPE_FORCE_GRAB_CURSOR:-0}" = 1 ]; then
+    gamescope_debug_focus_args+=(--force-grab-cursor)
+  fi
   if [ "${WOLF_KDE_GAMESCOPE_DEBUG_FOCUS:-0}" = 1 ]; then
     gamescope_debug_focus_args+=(--debug-focus)
+  fi
+  # Steam's performance-overlay slider configures MangoApp, not the normal
+  # in-process MangoHud layer. Let Gamescope own its overlay lifecycle so it
+  # remains above both Steam and games without per-game launch options.
+  if command -v mangoapp >/dev/null 2>&1; then
+    gamescope_debug_focus_args+=(--mangoapp)
+  else
+    echo "[wolf-kde-steam] mangoapp missing; performance overlay unavailable" >&2
   fi
   # Big Picture owns a fullscreen native-resolution Gamescope surface.
   # Desktop Steam below is a direct KWin client, without an outer compositor.
@@ -190,13 +237,13 @@ if [ "$WOLF_KDE_STEAM_MODE" = big-picture ] && [ "${WOLF_KDE_GAMESCOPE_HDR:-0}" 
   # nested compositor. Keep the lifetime lock in this launcher only; Steam can
   # spawn persistent browsers that must not hold it after Steam exits.
   # browsers; they must not keep the lock after Steam itself has exited.
-  /usr/games/gamescope "${gamescope_debug_focus_args[@]}" --backend wayland -e -f --hdr-enabled \
+  WAYLAND_DEBUG="${WOLF_KDE_GAMESCOPE_WAYLAND_DEBUG:-}" /usr/games/gamescope "${gamescope_debug_focus_args[@]}" --backend wayland -e -f --hdr-enabled \
     --virtual-connector-strategy SingleApplication \
     --hdr-sdr-content-nits "${WOLF_SDR_REFERENCE_WHITE:-203}" \
     -W "${GAMESCOPE_WIDTH:-3440}" -H "${GAMESCOPE_HEIGHT:-1440}" \
     -w "${GAMESCOPE_WIDTH:-3440}" -h "${GAMESCOPE_HEIGHT:-1440}" \
     -r "${GAMESCOPE_REFRESH:-60}" -- \
-    env VK_INSTANCE_LAYERS=VK_LAYER_FROG_gamescope_wsi_x86_64 PROTON_LOG=1 \
+    env -u WAYLAND_DEBUG VK_INSTANCE_LAYERS=VK_LAYER_FROG_gamescope_wsi_x86_64 PROTON_LOG=1 \
     "$steam" -steamos3 -gamepadui "$@" 9>&-
 else
   # Do not leak nested-WSI assumptions into the native desktop client/games.

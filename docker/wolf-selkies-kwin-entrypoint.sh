@@ -23,6 +23,9 @@ export KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
 export KWIN_OPENGL_INTERFACE=egl
 export KWIN_DISABLE_VULKAN=1
 export KWIN_FORCE_SW_CURSOR=1
+# The streamed parent provides relative motion even without a physical lock.
+# Subscribe by default; KWin selects it only while a child constrains its mouse.
+export KWIN_WAYLAND_STREAM_RELATIVE_POINTER="${KWIN_WAYLAND_STREAM_RELATIVE_POINTER:-1}"
 export KWIN_WAYLAND_HDR_PEAK_NITS="${WOLF_KDE_HDR_PEAK_NITS:-0}"
 # Wolf emits 3 surface units for 120 wheel units. KWayland's nested-pointer
 # wrapper drops the discrete/source events; restore their known wire units.
@@ -92,6 +95,13 @@ if [ "$(id -u)" = "0" ] && [ "${WOLF_KWIN_ROOT_INIT:-0}" != "1" ]; then
   chown ubuntu:ubuntu "$runtime_dir"
   chmod 0700 "$runtime_dir"
   chmod 1777 /tmp/.X11-unix
+  # Steam's virtual XInput pads are created after Docker populated /dev.
+  # Admit only devices proven to belong to this container's Steam uinput fds.
+  if [ "${WOLF_STEAM_INPUT_HOTPLUG:-1}" != 0 ]; then
+    python3 /usr/local/share/wolf/steam-input-hotplug.py \
+      --uid "$(id -u ubuntu)" --gid "$(id -g ubuntu)" \
+      >>/home/retro/wolf-steam-input-hotplug.log 2>&1 &
+  fi
   exec runuser -u ubuntu -- env \
     WOLF_KWIN_ROOT_INIT=1 \
     HOME=/home/retro \
@@ -132,7 +142,18 @@ hostname > "$owner_file"
 
 # The home is persistent and masks image Desktop files; refresh both managed
 # launchers on each session, without changing the shared Steam profile.
-mkdir -p "$HOME/Desktop"
+# A bare Selkies profile has no standard Videos directory. Keep one in the
+# persistent KDE home so Steam's default Game Recording export destination is
+# valid and exported clips survive a runner replacement.
+mkdir -p "$HOME/Desktop" "$HOME/Videos" "$HOME/.config"
+if [ ! -f "$HOME/.config/user-dirs.dirs" ]; then
+  cat > "$HOME/.config/user-dirs.dirs" <<'EOF'
+XDG_DESKTOP_DIR="$HOME/Desktop"
+XDG_VIDEOS_DIR="$HOME/Videos"
+EOF
+fi
+export XDG_DESKTOP_DIR="$HOME/Desktop"
+export XDG_VIDEOS_DIR="$HOME/Videos"
 install -m 0755 /usr/local/share/wolf/steam.desktop "$HOME/Desktop/steam.desktop"
 install -m 0755 /usr/local/share/wolf/steam-big-picture.desktop "$HOME/Desktop/steam-big-picture.desktop"
 install -m 0755 /usr/local/share/wolf/heroic.desktop "$HOME/Desktop/heroic.desktop"
@@ -182,6 +203,41 @@ exec dbus-run-session -- bash -lc '
   done
   test -S "$XDG_RUNTIME_DIR/wayland-kde" || { cat "$kwin_log" >&2; exit 1; }
   export WAYLAND_DISPLAY=wayland-kde
+  # Steam Game Recording consumes the Gamescope gamescope_pipewire protocol.
+  # That protocol is advertised only when Gamescope finds a live PipeWire
+  # server during startup. The base image exports a stale runtime directory,
+  # so use the per-runner XDG directory and bring up a private daemon before
+  # Steam starts Gamescope. The minimal runner deliberately has no desktop
+  # policy daemon, so keep the one required Gamescope Video/Source -> Steam
+  # capture link alive explicitly. Without it Steam creates a paused PipeWire
+  # node but never records a video segment.
+  export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+  pipewire_log=/home/retro/wolf-selkies-pipewire.log
+  pipewire >"$pipewire_log" 2>&1 &
+  pipewire_pid=$!
+  for _ in $(seq 1 50); do
+    [ -S "$PIPEWIRE_RUNTIME_DIR/pipewire-0" ] && break
+    if ! kill -0 "$pipewire_pid" 2>/dev/null; then
+      cat "$pipewire_log" >&2 || true
+      exit 1
+    fi
+    sleep .1
+  done
+  test -S "$PIPEWIRE_RUNTIME_DIR/pipewire-0" || {
+    cat "$pipewire_log" >&2 || true
+    exit 1
+  }
+  keep_steam_recording_link() {
+    # Gamescope exposes these stable protocol aliases as capture_0/input_0;
+    # PipeWire reports their resolved port names as capture_1/in_0. Polling
+    # also repairs the link when Steam recreates its recording client.
+    while kill -0 "$kwin_pid" 2>/dev/null; do
+      pw-link gamescope:capture_0 steam:input_0 >/dev/null 2>&1 || true
+      sleep 1
+    done
+  }
+  keep_steam_recording_link &
+  recording_link_pid=$!
   # The outer Wolf compositor advertised BT.2020 + PQ and patched KWin has
   # exposed those capabilities to KScreen. Enable both output modes before
   # Plasma starts so a new runner is HDR from its first rendered frame.
@@ -253,5 +309,9 @@ exec dbus-run-session -- bash -lc '
     kill "$steam_pid" 2>/dev/null || true
     wait "$steam_pid" 2>/dev/null || true
   fi
+  kill "$recording_link_pid" 2>/dev/null || true
+  wait "$recording_link_pid" 2>/dev/null || true
+  kill "$pipewire_pid" 2>/dev/null || true
+  wait "$pipewire_pid" 2>/dev/null || true
   exit 1
 '

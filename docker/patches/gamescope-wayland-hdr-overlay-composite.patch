@@ -1,0 +1,18 @@
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -1085,6 +1085,14 @@ namespace gamescope
+             if ( g_bOutputHDREnabled )
+                 bNeedsFullComposite |= g_bHDRItmEnable;
+ 
++            // SDR Steam notifications and HDR game frames must share one
++            // color-managed, alpha-blended output. Separate host subsurfaces
++            // otherwise delegate mixed-EOTF blending and alpha interpretation
++            // to the outer compositor. Keep the single-layer direct path,
++            // but use our compositor's PQ output for HDR overlays/cursors.
++            if ( g_bOutputHDREnabled && pFrameInfo->layers.count() > 1 )
++                bNeedsFullComposite = true;
++
+             if ( !m_pBackend->SupportsColorManagement() )
+                 bNeedsFullComposite |= ColorspaceIsHDR( pFrameInfo->layers.get( 0 ).colorspace );
+ 
