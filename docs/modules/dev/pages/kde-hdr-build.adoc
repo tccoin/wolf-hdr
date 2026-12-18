@@ -2,7 +2,7 @@
 :toc:
 
 This is the source-build entry point for the NVIDIA native-PQ streaming stack.
-It needs only this repository, Docker with Buildx, and internet access to the
+Install Git, Bash, curl, tar, sha256sum and Docker with Buildx. Allow access to the
 public registries/source repositories. It does *not* need another checkout,
 an exported Docker archive, pre-existing `local/*` images, or personal profiles.
 The current target is Linux x86-64; building does not require a GPU.
@@ -18,12 +18,23 @@ bash scripts/build-hdr-nvcodec.sh
 
 The changes on this page must be committed/pushed to the checkout you clone;
 an older remote revision does not include uncommitted working-tree changes.
-The outputs are `wolf:nvcodec-hdr` and `wolf-kde:hdr`. Output tags can be changed
-with `WOLF_OUTPUT_IMAGE` and `WOLF_KDE_IMAGE`; changing the KDE tag also requires
-updating the app's `runner.image` in the Wolf config. Use `BUILD_JOBS` to control
-compiler parallelism (default 4). Docker reuses ordinary build-layer caches.
+The outputs are `wolf:nvcodec-hdr`, `local/wolf-ui-hdr` and `wolf-kde:hdr`.
+Override tags with `WOLF_OUTPUT_IMAGE`, `WOLF_UI_IMAGE` and `WOLF_KDE_IMAGE`.
+When changing a UI or KDE tag, update the corresponding `runner.image` in
+the Wolf config. Use `BUILD_JOBS` to control compiler parallelism (default 16).
+Docker reuses ordinary build-layer caches.
 Building never restarts the running server unless `--deploy` is explicitly used
 with `WOLF_COMPOSE_FILE` pointing at the intended Compose file.
+
+Steam Game Recording export runs in Steam's legacy 32-bit worker even though its
+UI is 64-bit. `docker/kde-hdr.Dockerfile` therefore fetches the official NVIDIA
+compat32 user-space libraries matching `NVIDIA_COMPAT32_DRIVER_VERSION` (default
+`595.84`). It does not install a driver in the image or modify the host. The
+running launcher compares that value with `nvidia-smi` and declines to expose
+the libraries if they differ. On a new host, build with the exact installed
+driver version, for example `NVIDIA_COMPAT32_DRIVER_VERSION=595.84 bash
+scripts/build-hdr-nvcodec.sh`; update the argument whenever the host driver is
+updated and rebuild the KDE image.
 
 To check that a build does not depend on a workstation's Docker image store:
 
@@ -36,6 +47,21 @@ WOLF_BUILDER=wolf-clean bash scripts/build-hdr-nvcodec.sh
 The dedicated builder starts with its own empty cache and pulls only public
 base images. Do not import the old recovery archive or a cache to this builder
 when performing this check. `--no-cache` can force recompilation on later runs.
+
+== Wolf UI and client sources
+
+`tccoin/wolf-hdr` contains the server and Wolf UI build. The separate
+`tccoin/moonlight-qt-hdr-dualsense` client owns the Moonlight Common C patches.
+Neither build requires a checkout of the other repository.
+
+`bash scripts/build-wolf-ui.sh --check` downloads the pinned upstream
+games-on-whales/wolf-ui archive into a temporary directory, verifies its
+SHA-256 checksum, applies both patches in `third_party/wolf-ui/` and checks
+the startup script. Omit `--check` to build the UI image alone.
+To upgrade, change the commit and archive checksum in the script, rebase
+`build.patch` (SDK pin and permissions) and `hdr.patch` (UI and startup),
+then test the UI against the matching Wolf API. The runtime image digest
+is pinned in the script. Keep `WOLF_UI_AUTOUPDATE=False` in the UI runner.
 
 == Source layout and dependency versions
 
@@ -116,7 +142,7 @@ docker compose -f docker/compose.kde-hdr.yaml up -d
 The example uses the standard `/etc/wolf` persistent state and `/tmp/sockets`
 paths. It has no username-specific path, shared Steam library requirement,
 saved account, certificate or pairing secret. On the first start Wolf generates
-its default config, which now includes the `KDE Plasma HDR` app. Existing config
+its default config with `Wolf UI`, `Steam (KDE)` and `KDE`. Existing config
 files are *not* overwritten; add the app block from
 `src/moonlight-server/state/default/config.include.toml` manually when upgrading.
 If app rendering and encoding use different devices, set the KDE app's
@@ -281,6 +307,343 @@ check the numerical signal. Only the user can confirm physical display color
 and Steam/game interaction. No automated test should open a game/save or change
 its brightness settings. The nested KDE Mouse hardware module remains outside
 scope; the wheel patch handles streamed input without host mouse passthrough.
+
+=== HDR frame upload performance
+
+The HDR GL bridge keeps each copied frame in a private, reference-counted
+`GstGLBufferPool` texture backed by `GLMemoryPBO`. GStreamer 1.28's
+`cudaupload` uses GPU interop for PBO memory; plain wrapped `GLMemory` instead
+falls back to CPU readback and re-upload. Pooling also retains the CUDA
+registration across frames. Keep the independent PQ copy and its completion
+wait: removing them can reintroduce tearing when the compositor reuses its
+input buffer. `WOLF_HDR_GL_POOL=0` selects the previous wrapped-memory path
+only for controlled A/B measurements, not as a normal configuration.
+
+Run the isolated GPU regression in a build environment with the matching
+GStreamer GL/CUDA libraries and a render node. It creates its own offscreen
+buffers, checks changing 10-bit pixels before and after CUDA upload, and
+retains three old frames to detect premature pool reuse. It never opens a
+game or changes a running session:
+
+[source,bash]
+....
+cc -O2 -Wall -Wextra -Werror tests/platforms/linux/test-hdr-gl-copy.c \\
+  $(pkg-config --cflags --libs gstreamer-gl-1.0 gstreamer-allocators-1.0 \\
+    gstreamer-app-1.0 gbm egl) -o /tmp/test-hdr-gl-copy
+WOLF_HDR_GL_TEST_UPLOAD=1 WOLF_HDR_GL_TEST_FRAMES=2200 /tmp/test-hdr-gl-copy
+WOLF_HDR_GL_TEST_UPLOAD=1 WOLF_HDR_GL_POOL=0 /tmp/test-hdr-gl-copy
+....
+
+The measured copy/upload latency is not end-to-end streaming FPS. Validate
+actual source and encoded-frame rates after replacing the compositor plugin;
+a running Wolf process retains the old shared library until restarted.
+
+=== HDR Steam notifications in nested Gamescope
+
+The Wayland backend composites HDR frames with multiple layers into one
+color-managed PQ output before presenting to the outer desktop compositor.
+This keeps SDR Steam notifications and overlays in Gamescope's blending path
+instead of exposing a mixture of SDR and HDR host subsurfaces. Single-layer
+frames retain their direct presentation path; SDR sessions are unchanged.
+Steam UI does not need to produce PQ pixels: Gamescope maps its SDR layers
+using the configured SDR reference white, while preserving HDR game content.
+
+`python3 tests/platforms/linux/test-gamescope-hdr-overlay.py` checks the
+composition policy and build inclusion. The Gamescope build also checks the
+patch against the pinned source. These are not a substitute for runtime
+validation: trigger a screenshot/achievement toast over a running HDR game,
+check transparent margins and unchanged game highlights during the toast,
+and compare frame rate with and without it. Deploy only after permission to
+restart the user's session.
+
+==== NVIDIA XWayland Steam UI alpha bridge
+
+The UI-only bootstrap uses `STEAM_RUNTIME_STEAMRT` to enter Valve's original
+runtime through an image-owned entry point. Do not patch
+`steamwebhelper_sniper_wrap.sh` in the persistent Steam profile: client
+verification restores that file even on an ordinary startup.
+
+On NVIDIA, the parent Steam HTML compositor uses Mesa Zink on the GPU and an
+ARGB pixmap bridge. MIT-SHM 1.2 file-descriptor transport avoids sending each
+full-resolution UI layer over the X socket; OpenGL texture storage is reused.
+Embedded HTML child windows are redirected independently so their alpha is
+not flattened against an opaque parent. The bridge hooks SDL's GLX lookup,
+not global `dlsym` (forwarding `RTLD_NEXT` from another library can recurse).
+Chromium `--type=` children retain the native vendor. Game driver, input,
+resolution, refresh rate, and HDR settings are not changed by this bootstrap.
+Set `WOLF_STEAM_UI_ALPHA_WORKAROUND=0` to opt out before restarting Steam.
+
+Build the small `steam-ui-build` target independently for hot validation;
+the final runner copies both libraries and bootstrap scripts. Run
+`python3 tests/platforms/linux/test-steam-ui-bootstrap.py` for routing guards.
+`test-steam-ui-alpha.c`, linked with `-lGL -lX11`, tests a known half-transparent
+ARGB pixmap: with the UI GLX shim preloaded it must read back RGBA
+`128,0,0,128` without GL/X errors on the actual nested XWayland display.
+Also test real Overlay/notifications and a complete Steam restart.
+
+This remains a pixel-copy bridge, not zero-copy GPU pixmap import. Runtime
+tests at 3440x1440 measured roughly 3–5 ms per imported layer, versus about
+27 ms on the preceding X socket path. Animated UI samples reached about
+83–102 presents/s with one layer; these are not a guarantee of 165 fps,
+nor an end-to-end Moonlight measurement. Extra popup layers add copy work.
+
+=== Native DualSense input while Steam Overlay is open
+
+The shared Steam game wrapper selects `WINE_AUDIO_DRIVER=pulse` and
+`PROTON_USE_PIPEWIRE=0`. Some Proton variants default to native PipeWire;
+that local KDE path bypasses Wolf's Pulse sound and ScePad capture sinks.
+Selecting Pulse fixes ordinary game audio across variants, but does not add
+the Wolf ScePad endpoint-persona patches to an unpatched Proton build.
+
+Some games read native HID input independently of Steam's Overlay.
+The game wrapper preloads `wolf-native-hid-overlay.so` for every Steam title,
+without enabling Steam Input. The library observes nested
+Gamescope's `GAMESCOPE_FOCUSED_APP` property (Steam is 769) every 10 ms,
+and neutralizes game-facing controls while Steam has focus. After closing
+Overlay, controls must return to neutral before input resumes, preventing
+the closing button from also triggering a game action.
+
+Only Sony 054c:0ce6 report ID 1, length 64, from an actual hidraw character
+device is filtered. Device presence, report length, sequence, timestamps,
+accelerometer and battery remain unchanged. HID writes are not intercepted:
+rumble, adaptive triggers and the separate ScePad audio path remain intact.
+Steam's own controller input is unaffected. Missing X display or focus atom
+leaves input enabled. Other controller report formats pass through unchanged.
+Set `WOLF_NATIVE_HID_OVERLAY_GATE=0` before game launch to opt out.
+
+The independent `steam-ui-build` target compiles the library; the KDE runner
+copies it to `/usr/local/lib`. No persistent Proton file edits are needed.
+Compile and run `tests/platforms/linux/test-native-hid-overlay.c` with
+`-lX11 -ldl -pthread` to check neutral reports and release thresholds.
+Real-game validation must also check Overlay opening/closing, held buttons,
+and continued feedback. This is not a universal controller protocol filter.
+
+=== Recording capture performance
+
+The Gamescope `recording-device-local` patch keeps RGB composition and NV12
+conversion intermediates in device-local memory. It then copies both NV12
+planes into the mappable PipeWire buffer. This avoids shader reads/writes across
+PCIe on discrete GPUs without changing recording resolution, frame-rate or
+bitrate. The final buffer remains compatible with Steam's MemFd capture path;
+this is not a zero-copy encoder implementation. Steam's wrapper also selects
+the private KDE PipeWire runtime when restarting from a desktop shortcut.
+
+For performance validation, compare recording enabled / capture suspended /
+recording restored in the same running game scene, without opening a pause
+menu. Restore the capture link after the test. Keep stream and game settings
+unchanged, verify completed video segments decode with correct colors, and
+check the audio stream. Game present-call counts exclude frame generation at
+some interception points and must not be reported as final displayed FPS.
+
+Steam stores clips as separate DASH audio/video fragments. The clip directory
+can omit the last fragment needed to reach the selected clip end, even while
+the background ring recording still retains it. The `repair-steam-clip`
+container utility uses `clip.pb` and the source recording MPD to gather the
+selected time range for both tracks, then writes an ordinary synchronized MP4
+under `gamerecordings/repaired-clips/`. Run it while the source ring recording
+is still retained (Steam's configured retention window):
+
+[source,bash]
+....
+docker exec <KDE-container> repair-steam-clip \\
+  /home/retro/.steam/steam/userdata/<Steam-user-id>/gamerecordings/clips/<clip-directory>
+....
+
+This preserves the original Steam clip. It does not modify the live recorder;
+the current capture logs and fragment timestamps should still be checked when
+diagnosing a future timing problem.
+
+Wolf pauses the hidden UI's video producer when the client switches into a
+lobby, and resumes it when returning to the UI. It retains the compositor and
+session rather than deleting either. `tests/platforms/linux/test-ui-producer-pause.c`
+checks repeated pause/resume and shutdown of the real Wayland source; compile
+it with `pkg-config --cflags --libs gstreamer-1.0` inside the Wolf build image
+and run with a GPU render node and a private `XDG_RUNTIME_DIR`.
+
+=== Reconnect and retained lobby video sources
+
+Big Picture starts Gamescope with `--mangoapp`, so Steam's performance-overlay
+slider controls one overlay for the entire game session. The image builds a
+pinned upstream MangoApp with NVML enabled: the Ubuntu DFSG package alone does
+not supply NVIDIA GPU telemetry. Desktop Steam is not wrapped in this overlay.
+For frame-limit diagnostics, inspect Gamescope's effective target and Steam's
+unified refresh-cycle settings; a legacy `GAMESCOPE_FPS_LIMIT` X property can
+remain stale after the unified API updates the active target.
+
+The default Steam game wrapper also applies Wine's `GrabFullscreen=Y`
+through `steam-mouse-defaults.py` before launching Proton, for both desktop
+and Big Picture modes. It updates the selected tool's default-prefix template
+for first launches and the existing game prefix for subsequent launches,
+preserves other registry values and saves a one-time backup. Live wineserver
+prefixes are skipped. Native Linux games are unaffected; per-executable Wine
+overrides are preserved. Set `WOLF_STEAM_GRAB_FULLSCREEN=0` to skip future
+updates (this does not undo values already saved in a prefix).
+Run `python3 tests/platforms/linux/test-steam-mouse-defaults.py` for coverage.
+
+Nested KWin subscribes to the parent's relative-pointer protocol by default
+(`KWIN_WAYLAND_STREAM_RELATIVE_POINTER=1`). Upstream KWin only creates this
+receiver after its Right-Ctrl parent-lock shortcut, which otherwise leaves
+games with working menus but no camera input. The patch keeps the receiver
+across parent unlocks and pointer-device recreation. Relative motion is used
+while a child has a pointer constraint or the user explicitly locks the parent;
+otherwise desktop/menu motion remains absolute. The two handlers are mutually
+exclusive to prevent double movement. This does not permanently lock the KDE
+desktop or force Gamescope's `--force-grab-cursor`. Set the variable to `0` to
+restore upstream behaviour. Validate camera movement, menus, Overlay return,
+Alt+Tab and stream reconnect in a newly started KDE session before deploying.
+
+For embedded system PulseAudio, startup gives the shared socket directory
+sticky mode `1777` before starting services. Docker may recreate the host's
+temporary bind directory as root-owned `0755` after reboot; without this step,
+PulseAudio's unprivileged `pulse` user cannot bind its native socket and Wolf
+waits indefinitely. PulseAudio errors are forwarded to container logs.
+`bash tests/platforms/linux/test-pulse-startup.sh wolf:nvcodec-hdr` verifies
+startup from a fresh root-owned directory in an isolated, disposable container.
+
+Wolf shares its PulseAudio server between clients. The Pulse source plugin
+patch `docker/patches/gstreamer-pulse-explicit-source-pin.patch` adds
+`PA_STREAM_DONT_MOVE` only when a capture explicitly selects a device. This
+keeps each UI/lobby monitor capture on its own source when another client
+changes the server default or KDE attempts to move active captures. Captures
+that request the default source retain upstream behaviour. The Dockerfile
+rebuilds only this plugin from the same pinned GStreamer source, leaving the
+video/HDR toolchain unchanged. Verify with
+`bash tests/platforms/linux/test-pulse-multi-client.sh wolf:nvcodec-hdr`:
+two isolated GStreamer captures must remain on their respective monitors
+through default-source changes and reject explicit cross-client moves.
+
+Consumer pipeline names use the stable client session ID, while `listen-to`
+selects the current UI or lobby producer. These IDs must remain separate when
+resuming into a retained lobby; otherwise returning to the UI cannot locate
+the client's consumer. Same-ID UI rebuilds wait for the old producer threads
+to finish before registering replacement interpipe nodes. Pipeline shutdown
+also removes its GStreamer bus watch and event registrations.
+
+The CPU regression test uses real interpipe elements to check six reconnect /
+source-switch cycles, a simulated 16-hour producer timestamp, same-ID node
+recreation, and the producer shutdown barrier:
+
+[source,bash]
+....
+c++ -std=c++20 -Wall -Wextra -Werror -pthread -Isrc/moonlight-server \\
+  tests/platforms/linux/test-interpipe-reconnect.cpp \\
+  -o /tmp/test-interpipe-reconnect $(pkg-config --cflags --libs gstreamer-app-1.0)
+/tmp/test-interpipe-reconnect
+....
+
+Run inside the Wolf build environment with the interpipe plugin installed.
+This test does not replace live HDR client reconnect testing. Edit default
+tiles in `state/default/config.v7.toml`; CMake regenerates `config.include.toml`
+from this source, so edits only to the generated file will be overwritten.
+
+=== NVIDIA NGX and Witcher 3 Remastered DLSS
+
+The NVIDIA container runtime can expose Linux driver libraries without the
+driver's Windows NGX components. The KDE image installs the checksum-verified
+`nvngx.dll` and `_nvngx.dll` from the same NVIDIA installer used for compat32
+libraries into `/usr/lib/x86_64-linux-gnu/nvidia/wine`. Proton discovers that
+directory beside the resolved `libGLX_nvidia` and seeds the game prefix.
+Build with the host's matching NVIDIA driver version.
+
+Witcher 3 DX12 5.0.0.1041720 has a separate game-side Wine check that skips
+Streamline initialization. `scripts/repair-witcher3-dlss.py` provides an
+explicit, reversible DLSS-only workaround, with a full original-image SHA256
+guard. It is not applied automatically and no game executable is tracked.
+Close the game, then run:
+
+[source,bash]
+....
+python3 scripts/repair-witcher3-dlss.py --dry-run /path/to/bin/x64_dx12/witcher3.exe
+python3 scripts/repair-witcher3-dlss.py /path/to/bin/x64_dx12/witcher3.exe
+# Undo the workaround:
+python3 scripts/repair-witcher3-dlss.py --restore /path/to/bin/x64_dx12/witcher3.exe
+....
+
+The original executable is retained next to the game file. Steam validation
+or game updates can replace the patched executable. This utility intentionally
+does not clear the separate ray-tracing Wine flag: NVIDIA RT needs additional
+vkd3d-proton fixes to avoid a GPU hang. See
+https://github.com/ValveSoftware/Proton/issues/607#issuecomment-5892186859[upstream analysis].
+
+=== Steam-created virtual controller hotplug
+
+Wolf passes its own DualSense nodes to the runner. Steam Input can additionally
+create an XInput gamepad via `/dev/uinput` after the runner starts. Host udev
+does not populate Docker's private `/dev/input`, so Wine can see no XInput
+controller even though Steam itself still reads the DualSense correctly.
+
+The root entrypoint starts `steam-input-hotplug.py` before dropping privileges.
+It finds Steam processes only inside the runner PID namespace, duplicates each
+Steam uinput fd using Linux `pidfd_getfd`, and queries `UI_GET_SYSNAME`. Only
+the gamepad nodes belonging to that exact fd are published in the runner,
+with per-runner udev metadata and add/remove notifications. It does not expose
+every host gamepad, match devices merely by VID/PID, or change Steam Input
+preferences. Existing Wolf-supplied nodes are left alone. Missing managed nodes
+are repaired and notification failures are retried; device removal cleans up
+only nodes the publisher created. This requires Linux 5.6+ and the runner's
+existing `SYS_PTRACE` / `MKNOD` capabilities. Failures are logged in
+`wolf-steam-input-hotplug.log`; `WOLF_STEAM_INPUT_HOTPLUG=0` disables it.
+
+Both desktop and Big Picture startup now reconcile the installed games'
+wrapper settings before Steam runs. In Big Picture the wrapper preserves the
+existing outer Gamescope rather than starting a second one. No live Steam
+configuration is rewritten, and newly installed titles receive the wrapper
+at the next Steam startup.
+
+[source,bash]
+....
+python3 tests/platforms/linux/test-steam-input-hotplug.py
+python3 tests/platforms/linux/test-kde-launchers.py
+....
+
+=== Persistent ScePad WineBus integrity
+
+Native DualSense input can work while ScePad audio remains unavailable if the
+64-bit WineBus driver is replaced by an unpatched binary. The WinePulse trace
+then reports no active Sony controller during endpoint enumeration. Verify
+both architectures, not just the presence of the PulseAudio quad sink.
+
+`scripts/build-proton-scepad.sh` now applies the matching PE/Unix descriptor
+layout and retains each patched WineBus under
+`files/share/wolf-scepad/winebus/<architecture>/winebus.sys` inside the selected
+Proton installation. The Steam launcher runs `proton-scepad-integrity.py`
+before starting a game. It compares only that selected tool against its sealed
+copies and atomically restores a replaced driver, keeping a backup. It refuses
+repairs while that Proton's wineserver is running and leaves unsealed stock
+Proton installations unchanged. The compiled drivers stay in the external
+Proton installation, not this repository.
+
+The source patch is applied with `git apply --recount`; its GameInput device
+status hunk must describe the pinned source rather than already-patched code.
+Test the recovery helper with:
+
+[source,bash]
+....
+python3 tests/platforms/linux/test-proton-scepad-integrity.py
+....
+
+=== Held keyboard modifiers
+
+Wolf retains explicit left/right Shift, Ctrl, Alt and Meta edges instead of
+releasing a held modifier after each movement key. Generic Shift/Ctrl/Alt
+key codes are normalized to their left-side equivalents. Flags-only clients
+remain supported: inferred modifiers stay down until the flag clears or an
+explicit modifier takes ownership. Keyboard replacement on lobby hand-off
+clears the per-session tracking; Wolf UI shortcuts release both sides before
+switching the app. The state and emitted edges are serialized per session.
+
+The standalone regression test exercises the same helper as the server:
+
+[source,bash]
+....
+g++ -std=c++20 -Wall -Wextra -Werror -pthread -Isrc/moonlight-server \
+  tests/platforms/linux/test-keyboard-modifiers.cpp -o /tmp/wolf-test-keyboard-modifiers
+/tmp/wolf-test-keyboard-modifiers
+....
+
+The Catch2 control suite also covers all eight left/right modifier keys.
+Replacing the Wolf server requires a restart; the new KWin default relative
+pointer subscription requires a new KDE runner.
 
 === Validated signal (2026-09-22)
 

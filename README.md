@@ -1,4 +1,19 @@
-# games-on-whales/wolf
+# Wolf HDR
+
+This fork builds Wolf, Wolf UI and the KDE HDR desktop from one checkout.
+Follow the [NVIDIA build and deployment guide](docs/modules/dev/pages/kde-hdr-build.adoc)
+for host requirements, GPU selection and first launch.
+
+```bash
+bash scripts/build-hdr-nvcodec.sh
+```
+
+The [Wolf UI patches](third_party/wolf-ui/) apply to a pinned upstream revision.
+Run `bash scripts/build-wolf-ui.sh --check` to verify them without building images.
+The companion macOS client and its Moonlight Common C patches belong in
+`tccoin/moonlight-qt-hdr-dualsense`.
+
+## Upstream Wolf
 
 [![Linux build and test](https://github.com/games-on-whales/wolf/actions/workflows/linux-build-test.yml/badge.svg)](https://github.com/games-on-whales/wolf/actions/workflows/linux-build-test.yml)
 [![Discord](https://img.shields.io/discord/856434175455133727.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/kRGUDHNHt2)
