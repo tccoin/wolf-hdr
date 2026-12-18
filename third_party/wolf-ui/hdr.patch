@@ -1,0 +1,1231 @@
+diff --git a/scripts/startup.sh b/scripts/startup.sh
+index db3d097..1ff7d0a 100644
+--- a/scripts/startup.sh
++++ b/scripts/startup.sh
+@@ -13,5 +13,24 @@ done
+ 
+ gow_log "Starting Wolf-UI"
+ source /opt/gow/launch-comp.sh
++
++# Wolf starts this container immediately after creating its per-session
++# compositor.  The Wayland socket can exist before the compositor has
++# announced wl_shm, which makes Godot fail once and leaves Moonlight with no
++# video.  Wait for the socket and give the server a short, deterministic
++# initialization window before connecting.
++if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
++    wayland_socket="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
++    for _ in $(seq 1 100); do
++        [ -S "${wayland_socket}" ] && break
++        sleep 0.05
++    done
++    if [ ! -S "${wayland_socket}" ]; then
++        gow_log "[error] Wayland socket did not become available: ${wayland_socket}"
++        exit 1
++    fi
++    sleep 2
++fi
++
+ opts=( $WOLF_UI_ARGS )
+-launcher wolf-ui -f -t "${opts[@]}"
+\ No newline at end of file
++launcher wolf-ui -f -t "${opts[@]}"
+diff --git a/src/Resources/WolfAPI/Model/AppModel.cs b/src/Resources/WolfAPI/Model/AppModel.cs
+index a44c080..2cea1a6 100644
+--- a/src/Resources/WolfAPI/Model/AppModel.cs
++++ b/src/Resources/WolfAPI/Model/AppModel.cs
+@@ -22,6 +22,10 @@ namespace WolfUI
+         public string? IconPngPath {get;set;}
+         [JsonInclude, JsonPropertyName("start_virtual_compositor")]
+         public bool StartVirtualCompositor {get;set;}
++        [JsonInclude, JsonPropertyName("start_audio_server")]
++        public bool StartAudioServer {get;set;}
++        [JsonInclude, JsonPropertyName("controller_create_screenshot")]
++        public bool ControllerCreateScreenshot {get;set;}
+         [JsonInclude, JsonPropertyName("title")]
+         public string? Title {get;set;}
+         [JsonInclude, JsonPropertyName("id")]
+@@ -30,5 +34,17 @@ namespace WolfUI
+         public Resources.WolfAPI.Runner? Runner {get;set;}
+         [JsonInclude, JsonPropertyName("render_node")]
+         public string? RenderNode {get;set;}
++        [JsonInclude, JsonPropertyName("support_hdr")]
++        public bool SupportHdr {get;set;}
++        [JsonInclude, JsonPropertyName("video_producer_buffer_caps")]
++        public string? VideoProducerBufferCaps { get; set; }
++        [JsonInclude, JsonPropertyName("h264_gst_pipeline")]
++        public string? H264GstPipeline { get; set; }
++        [JsonInclude, JsonPropertyName("hevc_gst_pipeline")]
++        public string? HevcGstPipeline { get; set; }
++        [JsonInclude, JsonPropertyName("av1_gst_pipeline")]
++        public string? Av1GstPipeline { get; set; }
++        [JsonInclude, JsonPropertyName("opus_gst_pipeline")]
++        public string? OpusGstPipeline { get; set; }
+     }
+ }
+diff --git a/src/Resources/WolfAPI/Model/AppSettingsModel.cs b/src/Resources/WolfAPI/Model/AppSettingsModel.cs
+new file mode 100644
+index 0000000..d622ab5
+--- /dev/null
++++ b/src/Resources/WolfAPI/Model/AppSettingsModel.cs
+@@ -0,0 +1,19 @@
++using System.Text.Json.Serialization;
++
++namespace Resources.WolfAPI;
++
++public class UpdateAppSettingsRequest
++{
++    [JsonInclude, JsonPropertyName("profile_id")]
++    public string? ProfileId { get; set; }
++    [JsonInclude, JsonPropertyName("id")]
++    public string? Id { get; set; }
++    [JsonInclude, JsonPropertyName("support_hdr")]
++    public bool SupportHdr { get; set; }
++    [JsonInclude, JsonPropertyName("start_virtual_compositor")]
++    public bool StartVirtualCompositor { get; set; }
++    [JsonInclude, JsonPropertyName("start_audio_server")]
++    public bool StartAudioServer { get; set; }
++    [JsonInclude, JsonPropertyName("controller_create_screenshot")]
++    public bool ControllerCreateScreenshot { get; set; }
++}
+diff --git a/src/Resources/WolfAPI/Model/RuntimeSettingsModel.cs b/src/Resources/WolfAPI/Model/RuntimeSettingsModel.cs
+new file mode 100644
+index 0000000..dfc28e3
+--- /dev/null
++++ b/src/Resources/WolfAPI/Model/RuntimeSettingsModel.cs
+@@ -0,0 +1,24 @@
++using System.Text.Json.Serialization;
++
++namespace Resources.WolfAPI;
++
++public class RuntimeSettingsResponse
++{
++    [JsonInclude, JsonPropertyName("success")]
++    public bool Success { get; set; }
++
++    [JsonInclude, JsonPropertyName("single_player_disconnect_grace_seconds")]
++    public int SinglePlayerDisconnectGraceSeconds { get; set; }
++
++    [JsonInclude, JsonPropertyName("hdr_peak_nits")]
++    public int HdrPeakNits { get; set; }
++}
++
++public class UpdateRuntimeSettingsRequest
++{
++    [JsonInclude, JsonPropertyName("single_player_disconnect_grace_seconds")]
++    public int SinglePlayerDisconnectGraceSeconds { get; set; }
++
++    [JsonInclude, JsonPropertyName("hdr_peak_nits")]
++    public int HdrPeakNits { get; set; }
++}
+diff --git a/src/Resources/WolfAPI/Model/SessionModel.cs b/src/Resources/WolfAPI/Model/SessionModel.cs
+index 1fe96eb..5be35bb 100644
+--- a/src/Resources/WolfAPI/Model/SessionModel.cs
++++ b/src/Resources/WolfAPI/Model/SessionModel.cs
+@@ -20,6 +20,8 @@ public class Session
+     public int VideoRefreshRate {get;set;}
+     [JsonInclude, JsonPropertyName("audio_channel_count")]
+     public int AudioChannelCount {get;set;}
++    [JsonInclude, JsonPropertyName("hdr_output_requested")]
++    public bool HdrOutputRequested { get; set; }
+     [JsonInclude, JsonPropertyName("client_settings")]
+     public ClientSettings? ClientSettings {get;set;}
+ }
+@@ -30,4 +32,4 @@ public class SessionsResponse
+     public bool Success {get;set;}
+     [JsonInclude, JsonPropertyName("sessions")]
+     public List<Session>? Sessions {get;set;}
+-}
+\ No newline at end of file
++}
+diff --git a/src/Resources/WolfAPI/Model/VideoSettingsModel.cs b/src/Resources/WolfAPI/Model/VideoSettingsModel.cs
+index e27b5ea..ea3c236 100644
+--- a/src/Resources/WolfAPI/Model/VideoSettingsModel.cs
++++ b/src/Resources/WolfAPI/Model/VideoSettingsModel.cs
+@@ -18,4 +18,6 @@ public class VideoSettings
+     public string? RunnerRenderNode { get; set; }
+     [JsonInclude, JsonPropertyName("video_producer_buffer_caps")]
+     public string? VideoProducerBufferCaps { get; set; }
+-}
+\ No newline at end of file
++    [JsonInclude, JsonPropertyName("hdr_output")]
++    public bool HdrOutput { get; set; }
++}
+diff --git a/src/Resources/WolfAPI/WolfAPI.cs b/src/Resources/WolfAPI/WolfAPI.cs
+index 8f1c9ee..5364db9 100644
+--- a/src/Resources/WolfAPI/WolfAPI.cs
++++ b/src/Resources/WolfAPI/WolfAPI.cs
+@@ -3,6 +3,7 @@ using System;
+ using WolfUI;
+ using System.IO;
+ using System.Net.Http;
++using System.Text;
+ using System.Text.Json;
+ using System.Net.Sockets;
+ using System.Threading.Tasks;
+@@ -248,7 +249,7 @@ public partial class WolfApi : Resource
+             }
+ 
+             Logger.LogDebug("API call POST: {0} - {1}", url, data);
+-            StringContent content = new(data);
++            StringContent content = new(data, Encoding.UTF8, "application/json");
+             var result = await HttpClient.PostAsync($"{Api}{url}", content);
+             var returnData = await result.Content.ReadAsStringAsync();
+             Logger.LogDebug("API answer from: {0} - {1}", url, returnData);
+diff --git a/src/Resources/WolfAPI/v1/AppSettings.cs b/src/Resources/WolfAPI/v1/AppSettings.cs
+new file mode 100644
+index 0000000..9c2d219
+--- /dev/null
++++ b/src/Resources/WolfAPI/v1/AppSettings.cs
+@@ -0,0 +1,23 @@
++using System.Text.Json;
++using System.Threading.Tasks;
++
++namespace Resources.WolfAPI;
++
++public partial class WolfApi
++{
++    public static async Task<ErrorResponse> UpdateAppSettings(UpdateAppSettingsRequest settings)
++    {
++        var message = await PostAsync("/apps/settings", settings);
++        if (string.IsNullOrWhiteSpace(message))
++            return new ErrorResponse { Success = false, Error = "Wolf did not return a settings response." };
++        try
++        {
++            return JsonSerializer.Deserialize<ErrorResponse>(message, JsonOptions)
++                ?? new ErrorResponse { Success = false, Error = "Wolf returned an invalid settings response." };
++        }
++        catch (JsonException)
++        {
++            return new ErrorResponse { Success = false, Error = "Wolf returned an invalid settings response." };
++        }
++    }
++}
+diff --git a/src/Resources/WolfAPI/v1/Apps.cs b/src/Resources/WolfAPI/v1/Apps.cs
+index 4c88ea8..0b846b4 100644
+--- a/src/Resources/WolfAPI/v1/Apps.cs
++++ b/src/Resources/WolfAPI/v1/Apps.cs
+@@ -26,7 +26,10 @@ public partial class WolfApi
+     }
+     public static async Task<ErrorResponse> AddApp(App app)
+     {
+-        var message = await PostAsync($"/apps/add", app);
++        // The stable Wolf API validates this payload strictly.  Keep this DTO
++        // limited to fields it exposes, so an optional UI-only setting cannot
++        // make a normal tile update fail.
++        var message = await PostAsync($"/apps/add", new AppAddRequest(app));
+         if (message == null) return new ErrorResponse() { Success = false };
+         var response = JsonSerializer.Deserialize<ErrorResponse>(message);
+         return response ?? new ErrorResponse() { Success = false };
+@@ -34,9 +37,65 @@ public partial class WolfApi
+ 
+     public static async Task<ErrorResponse> DeleteApp(string appId)
+     {
+-        var message = await PostAsync($"/apps/add", appId);
++        var message = await PostAsync($"/apps/delete", new AppDeleteRequest { Id = appId });
+         if (message == null) return new ErrorResponse() { Success = false };
+         var response = JsonSerializer.Deserialize<ErrorResponse>(message);
+         return response ?? new ErrorResponse() { Success = false };
+     }
+-}
+\ No newline at end of file
++
++    private sealed class AppDeleteRequest
++    {
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("id")]
++        public string? Id { get; set; }
++    }
++
++    private sealed class AppAddRequest
++    {
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("title")]
++        public string? Title { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("id")]
++        public string? Id { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("support_hdr")]
++        public bool SupportHdr { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("icon_png_path")]
++        public string? IconPngPath { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("h264_gst_pipeline")]
++        public string? H264GstPipeline { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("hevc_gst_pipeline")]
++        public string? HevcGstPipeline { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("av1_gst_pipeline")]
++        public string? Av1GstPipeline { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("render_node")]
++        public string? RenderNode { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("opus_gst_pipeline")]
++        public string? OpusGstPipeline { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("start_virtual_compositor")]
++        public bool StartVirtualCompositor { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("start_audio_server")]
++        public bool StartAudioServer { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("controller_create_screenshot")]
++        public bool ControllerCreateScreenshot { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("video_producer_buffer_caps")]
++        public string? VideoProducerBufferCaps { get; set; }
++        [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonPropertyName("runner")]
++        public Runner? Runner { get; set; }
++
++        public AppAddRequest(App app)
++        {
++            Title = app.Title;
++            Id = app.Id;
++            SupportHdr = app.SupportHdr;
++            IconPngPath = app.IconPngPath;
++            H264GstPipeline = app.H264GstPipeline;
++            HevcGstPipeline = app.HevcGstPipeline;
++            Av1GstPipeline = app.Av1GstPipeline;
++            RenderNode = app.RenderNode;
++            OpusGstPipeline = app.OpusGstPipeline;
++            StartVirtualCompositor = app.StartVirtualCompositor;
++            StartAudioServer = app.StartAudioServer;
++            ControllerCreateScreenshot = app.ControllerCreateScreenshot;
++            VideoProducerBufferCaps = app.VideoProducerBufferCaps;
++            Runner = app.Runner;
++        }
++    }
++}
+diff --git a/src/Resources/WolfAPI/v1/RuntimeSettings.cs b/src/Resources/WolfAPI/v1/RuntimeSettings.cs
+new file mode 100644
+index 0000000..7cb577b
+--- /dev/null
++++ b/src/Resources/WolfAPI/v1/RuntimeSettings.cs
+@@ -0,0 +1,32 @@
++using System.Text.Json;
++using System.Threading.Tasks;
++
++namespace Resources.WolfAPI;
++
++public partial class WolfApi
++{
++    public static Task<RuntimeSettingsResponse?> GetRuntimeSettings() =>
++        GetAsync<RuntimeSettingsResponse>("/runtime-settings");
++
++    public static async Task<RuntimeSettingsResponse?> UpdateRuntimeSettings(int disconnectGraceSeconds, int hdrPeakNits)
++    {
++        var message = await PostAsync("/runtime-settings", new UpdateRuntimeSettingsRequest
++        {
++            SinglePlayerDisconnectGraceSeconds = disconnectGraceSeconds,
++            HdrPeakNits = hdrPeakNits
++        });
++
++        return message is null
++            ? null
++            : JsonSerializer.Deserialize<RuntimeSettingsResponse>(message, JsonOptions);
++    }
++
++    public static async Task<bool> RestartWolfService()
++    {
++        // PostAsync accepts a raw JSON string; avoid serializing an anonymous
++        // object just for an endpoint that deliberately has no request body.
++        var message = await PostAsync("/service/restart", "{}");
++        return message is not null
++            && JsonSerializer.Deserialize<RuntimeSettingsResponse>(message, JsonOptions)?.Success == true;
++    }
++}
+diff --git a/src/Resources/WolfAPI/v1/Utils.cs b/src/Resources/WolfAPI/v1/Utils.cs
+index 0dc41c3..4c661e6 100644
+--- a/src/Resources/WolfAPI/v1/Utils.cs
++++ b/src/Resources/WolfAPI/v1/Utils.cs
+@@ -27,6 +27,15 @@ public partial class WolfApi
+     }
+     public static async Task<Texture2D?> GetIcon(string iconPath, double hCacheDuration = 1.0, int retry = 0)
+     {
++        // Godot's Image loader accepts raster assets here only.  Retrying an
++        // SVG five times after a lobby is created floods the same API client
++        // used by the create -> join transaction and can leave a freshly
++        // created lobby without its owner attached.
++        if (iconPath.EndsWith(".svg", StringComparison.OrdinalIgnoreCase))
++        {
++            Logger.LogDebug("Skipping unsupported SVG icon: {0}", iconPath);
++            return null;
++        }
+         if (retry >= 5)
+         {
+             Logger.LogError("Failed Loading {0} 5 times, skipping", iconPath);
+diff --git a/src/Scenes/Main/Body/Apps/App.cs b/src/Scenes/Main/Body/Apps/App.cs
+index ae8c8fe..5defbb3 100644
+--- a/src/Scenes/Main/Body/Apps/App.cs
++++ b/src/Scenes/Main/Body/Apps/App.cs
+@@ -30,6 +30,13 @@ public partial class App : MarginContainer, IRestorable<App>
+ 		}
+ 	}
+ 	private Resources.WolfAPI.Lobby? _runningLobby;
++	private Panel? _focusHighlight;
++	private PopupPanel? _settingsPopup;
++	private CheckButton? _hdrToggle;
++	private CheckButton? _screenshotToggle;
++	private CheckButton? _compositorToggle;
++	private CheckButton? _audioToggle;
++	private Label? _settingsStatus;
+ 	//private Resources.WolfAPI.AppEntry _appEntry;
+ 	private bool _isImageOnDisc = true;
+ 	
+@@ -62,6 +69,68 @@ public partial class App : MarginContainer, IRestorable<App>
+ 		return false;
+ 	}
+ 
++	// Wolf UI can be connected through either an SDR or HDR Moonlight session.
++	// The launcher must carry that already-negotiated transport forward to a
++	// lobby.  SupportHdr says the app *can* use HDR; the source caps say whether
++	// this particular client actually requested it.
++	private bool UseRequestedHdrTransport(Resources.WolfAPI.Session session)
++	{
++		if (!SupportHdr) return false;
++		if (session.HdrOutputRequested) return true;
++		var caps = System.Environment.GetEnvironmentVariable("WOLF_VIDEO_BUFFER_CAPS") ?? "";
++		return caps.Contains("RGB10", StringComparison.OrdinalIgnoreCase)
++			|| caps.Contains("P010", StringComparison.OrdinalIgnoreCase)
++			|| caps.Contains("bt2100", StringComparison.OrdinalIgnoreCase)
++			|| caps.Contains("mastering-display-info", StringComparison.OrdinalIgnoreCase);
++	}
++
++	// Steam's runner owns a global GPU/Steam Input stack.  Starting a second
++	// WolfSteam lobby from another Wolf UI session makes both instances see the
++	// same virtual input devices and can also compete for the encoder.  Keep
++	// this policy in the launcher so it applies equally to Steam, Steam HDR,
++	// and the dedicated Cyberpunk launcher, which all use the WolfSteam runner.
++	private async System.Threading.Tasks.Task StopConflictingSteamLobbies()
++	{
++		if (Runner?.Name != "WolfSteam")
++			return;
++
++		var currentLobbyId = _runningLobby?.Id;
++		var lobbies = await WolfApi.GetLobbies();
++		var stoppedAny = false;
++		foreach (var lobby in lobbies)
++		{
++			if (lobby.Id is null || lobby.Id == currentLobbyId || lobby.Runner?.Name != "WolfSteam")
++				continue;
++
++			GD.Print($"Stopping existing Steam lobby {lobby.Id} before starting {Title}");
++			await WolfApi.StopLobby(lobby.Id);
++			stoppedAny = true;
++		}
++
++		// StopLobby is asynchronous on the server.  Wait until the old lobby is
++		// absent so a new Gamescope/NVENC session never overlaps it.
++		if (!stoppedAny)
++			return;
++		for (var attempt = 0; attempt < 20; attempt++)
++		{
++			await ToSignal(GetTree().CreateTimer(0.2), SceneTreeTimer.SignalName.Timeout);
++			var remaining = await WolfApi.GetLobbies();
++			var hasConflictingSteam = false;
++			foreach (var lobby in remaining)
++			{
++				if (lobby.Id != currentLobbyId && lobby.Runner?.Name == "WolfSteam")
++				{
++					hasConflictingSteam = true;
++					break;
++				}
++			}
++			if (!hasConflictingSteam)
++				return;
++		}
++
++		GD.PushWarning($"Timed out waiting for a previous Steam lobby to stop before starting {Title}");
++	}
++
+ 	// Called when the node enters the scene tree for the first time.
+ 	public override async void _Ready()
+ 	{
+@@ -79,12 +148,45 @@ public partial class App : MarginContainer, IRestorable<App>
+ 		//AppProgress.Hide();
+ 		AppButton.Pressed += OnPressed;
+ 
+-		FocusEntered += AppMenu.Hide;
++		// AppCardBackground is drawn above Godot's built-in Button focus style.
++		// Put a real overlay above that background so tile selection is obvious
++		// with a controller, keyboard, or mouse.
++		_focusHighlight = new Panel
++		{
++			Visible = false,
++			MouseFilter = MouseFilterEnum.Ignore,
++			LayoutMode = 1,
++			AnchorRight = 1.0f,
++			AnchorBottom = 1.0f,
++			GrowHorizontal = GrowDirection.Both,
++			GrowVertical = GrowDirection.Both
++		};
++		_focusHighlight.AddThemeStyleboxOverride("panel", new StyleBoxFlat
++		{
++			BgColor = new Color(0.10f, 0.65f, 1.0f, 0.10f),
++			BorderColor = new Color(0.25f, 0.85f, 1.0f, 1.0f),
++			BorderWidthLeft = 5,
++			BorderWidthTop = 5,
++			BorderWidthRight = 5,
++			BorderWidthBottom = 5,
++			CornerRadiusTopLeft = 10,
++			CornerRadiusTopRight = 10,
++			CornerRadiusBottomLeft = 10,
++			CornerRadiusBottomRight = 10,
++			ShadowColor = new Color(0.05f, 0.70f, 1.0f, 0.65f),
++			ShadowSize = 14
++		});
++		AppButton.AddChild(_focusHighlight);
++		AppButton.MoveChild(_focusHighlight, 1);
++		AppButton.FocusEntered += () => SetSelected(true);
++		AppButton.FocusExited += () => SetSelected(false);
++		AppButton.FocusEntered += AppMenu.Hide;
+ 		MenuButtonCancle.Pressed += AppButton.GrabFocus; //Hides menu via the FocusEntered above
+ 		MenuButtonUpdate.Pressed += PullImage;
+ 		MenuButtonCoop.Pressed += OnCoopPressed;
+ 		MenuButtonStop.Pressed += OnStopPressed;
+ 		MenuButtonStart.Pressed += OnStartPressed;
++		MenuButtonSettings.Pressed += OpenSettings;
+ 
+ 		State = AppState.OK;
+ 
+@@ -123,6 +225,12 @@ public partial class App : MarginContainer, IRestorable<App>
+ 		GetTree().CreateTimer(15.0, true).Timeout += onTimeout;
+ 	}
+ 
++	private void SetSelected(bool selected)
++	{
++		if (IsInstanceValid(_focusHighlight))
++			_focusHighlight!.Visible = selected;
++	}
++
+ 	public override void _ExitTree()
+ 	{
+ 		base._ExitTree();
+@@ -197,7 +305,8 @@ public partial class App : MarginContainer, IRestorable<App>
+ 				MenuButtonUpdate.HasFocus() ||
+ 				MenuButtonCoop.HasFocus() ||
+ 				MenuButtonStop.HasFocus() ||
+-				MenuButtonStart.HasFocus())
++				MenuButtonStart.HasFocus() ||
++				MenuButtonSettings.HasFocus())
+ 			)
+ 		{
+ 			AppMenu.Hide();
+@@ -329,8 +438,6 @@ public partial class App : MarginContainer, IRestorable<App>
+ 
+ 	private async void OnStartPressed()
+ 	{
+-		//TODO: check if user already has a open singleplayer lobby for the chosen ap or folder and if yes re-join.
+-
+ 		if (Runner?.Name is null) return;
+ 
+ 		MenuButtonStart.Disabled = true;
+@@ -342,6 +449,8 @@ public partial class App : MarginContainer, IRestorable<App>
+ 			return;
+ 		}
+ 
++		await StopConflictingSteamLobbies();
++
+ 		var lobby = _runningLobby;
+ 
+ 		var lobbyId = lobby?.Id;
+@@ -357,7 +466,10 @@ public partial class App : MarginContainer, IRestorable<App>
+ 				Name = Title,
+ 				MultiUser = false,
+ 				IconPngPath = GetIconPath(),
+-				StopWhenEveryoneLeaves = false,
++				// A single-user app must release its compositor when the client
++				// disconnects. Keeping it alive makes the next app switch create a
++				// second NVIDIA Wayland compositor and can lose the GPU device.
++				StopWhenEveryoneLeaves = true,
+ 				RunnerStateFolder = $"profile-data/{WolfApi.ActiveProfile.Id}/{Runner.Name}",
+ 				Runner = Runner,
+ 				VideoSettings = new VideoSettings
+@@ -367,7 +479,8 @@ public partial class App : MarginContainer, IRestorable<App>
+ 					RefreshRate = session.VideoRefreshRate,
+ 					RunnerRenderNode = RenderNode,
+ 					WaylandRenderNode = RenderNode,
+-					VideoProducerBufferCaps = System.Environment.GetEnvironmentVariable("WOLF_VIDEO_BUFFER_CAPS") ?? ""
++					VideoProducerBufferCaps = VideoProducerBufferCaps ?? System.Environment.GetEnvironmentVariable("WOLF_VIDEO_BUFFER_CAPS") ?? "",
++					HdrOutput = UseRequestedHdrTransport(session)
+ 				},
+ 				AudioSettings = new AudioSettings
+ 				{
+@@ -378,21 +491,35 @@ public partial class App : MarginContainer, IRestorable<App>
+ 			lobbyId = await WolfApi.CreateLobby(lobby);
+ 		}
+ 
+-		State = AppState.PLAYING;
+-
++		// Do not mark the tile as running until its owner is actually attached.
++		// A failed join used to leave a live KDE container behind while the UI
++		// stayed on Select Application, which looks exactly like a frozen start.
++		if (lobbyId is null)
++		{
++			MenuButtonStart.Disabled = false;
++			return;
++		}
+ 
+-		if (lobbyId is not null)
++		var response = await WolfApi.JoinLobby(lobbyId, WolfApi.SessionId);
++		if (response is null || !response.Success)
+ 		{
+-			var response = await WolfApi.JoinLobby(lobbyId, WolfApi.SessionId);
+-			if (response?.Success == false)
++			var message = response?.Error ?? "Wolf did not confirm the lobby join.";
++			GD.PushError($"Failed to join lobby {lobbyId}: {message}");
++			// This call created the lobby in this launch path, so it is safe to
++			// clean it up and let the user retry without stale compositor state.
++			if (_runningLobby?.Id == lobbyId)
++				await WolfApi.StopLobby(lobbyId);
++			await QuestionDialogue.OpenDialogue("Unable to start application", message, new Dictionary<string, bool>()
+ 			{
+-				await QuestionDialogue.OpenDialogue("Lobby full", "The Lobby you tried joining is Full.", new Dictionary<string, bool>()
+-				{
+-					{"OK", true}
+-				});
+-			}
++				{"OK", true}
++			});
++			MenuButtonStart.Disabled = false;
++			AppButton.GrabFocus();
++			return;
+ 		}
+ 
++		State = AppState.PLAYING;
++
+ 
+ 		MenuButtonStart.Disabled = false;
+ 
+@@ -446,7 +573,8 @@ public partial class App : MarginContainer, IRestorable<App>
+ 				RefreshRate = session.VideoRefreshRate,
+ 				RunnerRenderNode = RenderNode,
+ 				WaylandRenderNode = RenderNode,
+-				VideoProducerBufferCaps = System.Environment.GetEnvironmentVariable("WOLF_VIDEO_BUFFER_CAPS") ?? ""
++				VideoProducerBufferCaps = VideoProducerBufferCaps ?? System.Environment.GetEnvironmentVariable("WOLF_VIDEO_BUFFER_CAPS") ?? "",
++				HdrOutput = UseRequestedHdrTransport(session)
+ 			},
+ 			AudioSettings = new AudioSettings
+ 			{
+@@ -488,4 +616,151 @@ public partial class App : MarginContainer, IRestorable<App>
+ 		if (Runner?.Image is null) return;
+ 		WolfApi.PullImage(Runner.Image);
+ 	}
++
++	private void OpenSettings()
++	{
++		if (Id is null)
++			return;
++
++		AppMenu.Hide();
++		if (!IsInstanceValid(_settingsPopup))
++			BuildSettingsPopup();
++
++		_hdrToggle!.ButtonPressed = SupportHdr;
++		_screenshotToggle!.ButtonPressed = ControllerCreateScreenshot;
++		_compositorToggle!.ButtonPressed = StartVirtualCompositor;
++		_audioToggle!.ButtonPressed = StartAudioServer;
++		_settingsStatus!.Text = "Changes apply to future launches immediately; this stream is not interrupted.";
++		_settingsPopup!.PopupCentered(new Vector2I(900, 760));
++		_hdrToggle.GrabFocus();
++	}
++
++	private void BuildSettingsPopup()
++	{
++		var popup = new PopupPanel { Exclusive = true, Size = new Vector2I(900, 760) };
++		var panel = new PanelContainer();
++		panel.AddThemeStyleboxOverride("panel", NewSettingsPanelStyle(new Color("172235"), 18, 2, new Color("4d87b8")));
++		var margin = new MarginContainer();
++		margin.AddThemeConstantOverride("margin_left", 36);
++		margin.AddThemeConstantOverride("margin_top", 32);
++		margin.AddThemeConstantOverride("margin_right", 36);
++		margin.AddThemeConstantOverride("margin_bottom", 30);
++		var content = new VBoxContainer();
++		content.AddThemeConstantOverride("separation", 14);
++		margin.AddChild(content);
++		panel.AddChild(margin);
++		popup.AddChild(panel);
++
++		content.AddChild(NewSettingsLabel($"{Title} settings", 30, new Color(0.40f, 0.80f, 1.0f)));
++		content.AddChild(NewSettingsLabel("Saved settings hot-reload for this tile. Your current stream stays connected.", 17, new Color(0.46f, 0.92f, 0.68f)));
++		content.AddChild(NewSettingsLabel("HDR transport takes effect the next time this tile is launched. It does not replace the tile's runner or compositor.", 16, new Color(0.68f, 0.75f, 0.84f)));
++
++		_hdrToggle = NewSettingsToggle("Enable HDR transport for this tile", "Advertise HDR to Moonlight and pass an HDR request to an HDR-capable runner.");
++		_screenshotToggle = NewSettingsToggle("DualSense Create takes a Steam screenshot", "Keeps native PS5 controller passthrough; Create also sends F12 once per press.");
++		_compositorToggle = NewSettingsToggle("Start a virtual compositor", "Required by most graphical apps. Turn off only for apps that provide their own compositor.");
++		_audioToggle = NewSettingsToggle("Start Wolf virtual audio", "Required by apps that need Wolf to route their audio into the stream.");
++		content.AddChild(NewSettingsCard(_hdrToggle));
++		content.AddChild(NewSettingsCard(_screenshotToggle));
++		content.AddChild(NewSettingsCard(_compositorToggle));
++		content.AddChild(NewSettingsCard(_audioToggle));
++
++		_settingsStatus = NewSettingsLabel("", 16, new Color(0.68f, 0.75f, 0.84f));
++		content.AddChild(_settingsStatus);
++		var actions = new HBoxContainer();
++		actions.AddThemeConstantOverride("separation", 14);
++		var save = new Button { Text = "Save settings", CustomMinimumSize = new Vector2(220, 50) };
++		save.AddThemeStyleboxOverride("normal", NewSettingsPanelStyle(new Color("1c6fab"), 10, 0, Colors.Transparent));
++		save.AddThemeFontSizeOverride("font_size", 18);
++		var cancel = new Button { Text = "Cancel", CustomMinimumSize = new Vector2(150, 50) };
++		save.Pressed += SaveSettingsAndRestart;
++		cancel.Pressed += () => popup.Hide();
++		actions.AddChild(save);
++		actions.AddChild(cancel);
++		content.AddChild(actions);
++		AddChild(popup);
++		_settingsPopup = popup;
++	}
++
++	private async void SaveSettingsAndRestart()
++	{
++		if (Id is null || _settingsStatus is null || _hdrToggle is null || _screenshotToggle is null || _compositorToggle is null || _audioToggle is null)
++			return;
++
++		var previousHdr = SupportHdr;
++		var previousCompositor = StartVirtualCompositor;
++		var previousAudio = StartAudioServer;
++		var previousScreenshot = ControllerCreateScreenshot;
++		SupportHdr = _hdrToggle.ButtonPressed;
++		StartVirtualCompositor = _compositorToggle.ButtonPressed;
++		StartAudioServer = _audioToggle.ButtonPressed;
++		ControllerCreateScreenshot = _screenshotToggle.ButtonPressed;
++
++		_settingsStatus.Text = "Saving tile settings…";
++		var saved = await WolfApi.UpdateAppSettings(new UpdateAppSettingsRequest
++		{
++			ProfileId = WolfApi.ActiveProfile.Id,
++			Id = Id,
++			SupportHdr = SupportHdr,
++			StartVirtualCompositor = StartVirtualCompositor,
++			StartAudioServer = StartAudioServer,
++			ControllerCreateScreenshot = ControllerCreateScreenshot
++		});
++		if (!saved.Success)
++		{
++			_settingsStatus.Text = "Save failed. The current tile was not changed.";
++			SupportHdr = previousHdr;
++			StartVirtualCompositor = previousCompositor;
++			StartAudioServer = previousAudio;
++			ControllerCreateScreenshot = previousScreenshot;
++			return;
++		}
++
++		_settingsStatus.Text = "Saved. New launches will use these settings.";
++	}
++
++	private static CheckButton NewSettingsToggle(string title, string tooltip)
++	{
++		var toggle = new CheckButton
++		{
++			Text = title,
++			TooltipText = tooltip,
++			CustomMinimumSize = new Vector2(0, 48),
++			AutowrapMode = TextServer.AutowrapMode.WordSmart
++		};
++		toggle.AddThemeFontSizeOverride("font_size", 18);
++		return toggle;
++	}
++
++	private static PanelContainer NewSettingsCard(Control control)
++	{
++		var card = new PanelContainer();
++		card.AddThemeStyleboxOverride("panel", NewSettingsPanelStyle(new Color("213149"), 12, 1, new Color("36516f")));
++		var margin = new MarginContainer();
++		margin.AddThemeConstantOverride("margin_left", 18);
++		margin.AddThemeConstantOverride("margin_right", 18);
++		margin.AddThemeConstantOverride("margin_top", 5);
++		margin.AddThemeConstantOverride("margin_bottom", 5);
++		margin.AddChild(control);
++		card.AddChild(margin);
++		return card;
++	}
++
++	private static StyleBoxFlat NewSettingsPanelStyle(Color background, int radius, int borderWidth, Color border)
++	{
++		var style = new StyleBoxFlat { BgColor = background, CornerRadiusTopLeft = radius, CornerRadiusTopRight = radius, CornerRadiusBottomLeft = radius, CornerRadiusBottomRight = radius };
++		style.BorderWidthLeft = borderWidth;
++		style.BorderWidthTop = borderWidth;
++		style.BorderWidthRight = borderWidth;
++		style.BorderWidthBottom = borderWidth;
++		style.BorderColor = border;
++		return style;
++	}
++
++	private static Label NewSettingsLabel(string text, int size, Color color)
++	{
++		var label = new Label { Text = text, AutowrapMode = TextServer.AutowrapMode.WordSmart };
++		label.AddThemeFontSizeOverride("font_size", size);
++		label.AddThemeColorOverride("font_color", color);
++		return label;
++	}
+ }
+diff --git a/src/Scenes/Main/Body/Apps/App.tscn b/src/Scenes/Main/Body/Apps/App.tscn
+index 0d0e2c0..deb6184 100644
+--- a/src/Scenes/Main/Body/Apps/App.tscn
++++ b/src/Scenes/Main/Body/Apps/App.tscn
+@@ -233,15 +233,24 @@ text = "Start Co-op"
+ unique_name_in_owner = true
+ layout_mode = 2
+ focus_neighbor_top = NodePath("../MenuButtonCoop")
+-focus_neighbor_bottom = NodePath("../MenuButtonCancle")
+-focus_next = NodePath("../MenuButtonCancle")
++focus_neighbor_bottom = NodePath("../MenuButtonSettings")
++focus_next = NodePath("../MenuButtonSettings")
+ focus_previous = NodePath("../MenuButtonCoop")
+ text = "Check for Update"
+ 
+-[node name="MenuButtonCancle" type="Button" parent="HBoxContainer/AppButton/AppMenu/PanelContainer/MarginContainer/VBoxContainer"]
++[node name="MenuButtonSettings" type="Button" parent="HBoxContainer/AppButton/AppMenu/PanelContainer/MarginContainer/VBoxContainer"]
+ unique_name_in_owner = true
+ layout_mode = 2
+ focus_neighbor_top = NodePath("../MenuButtonUpdate")
++focus_neighbor_bottom = NodePath("../MenuButtonCancle")
++focus_next = NodePath("../MenuButtonCancle")
++focus_previous = NodePath("../MenuButtonUpdate")
++text = "Settings"
++
++[node name="MenuButtonCancle" type="Button" parent="HBoxContainer/AppButton/AppMenu/PanelContainer/MarginContainer/VBoxContainer"]
++unique_name_in_owner = true
++layout_mode = 2
++focus_neighbor_top = NodePath("../MenuButtonSettings")
+ focus_neighbor_bottom = NodePath("../MenuButtonStart")
+ focus_next = NodePath("../MenuButtonStart")
+ focus_previous = NodePath("../MenuButtonUpdate")
+diff --git a/src/Scenes/Main/Body/Settings/Settings.cs b/src/Scenes/Main/Body/Settings/Settings.cs
+index a10eb06..1a02878 100644
+--- a/src/Scenes/Main/Body/Settings/Settings.cs
++++ b/src/Scenes/Main/Body/Settings/Settings.cs
+@@ -1,62 +1,205 @@
+ using Godot;
+-using Skerga.GodotNodeUtilGenerator;
+-using System.Linq;
++using Resources.WolfAPI;
+ 
+ namespace WolfUI;
+ 
+-//WIP
+-[SceneAutoConfigure]
+ public partial class Settings : Control
+ {
+-    [Export]
+-    bool SwitchSzene
++    private readonly int[] _graceOptions = [0, 300, 600, 900, 1800, 2700, 3600, 5400, 7200, 10800, 14400, 21600, 28800, 43200];
++    private OptionButton? _gracePicker;
++    private SpinBox? _hdrPeakNits;
++    private Label? _status;
++    private bool _built;
++
++    public override void _Ready()
++    {
++        BuildView();
++        VisibilityChanged += () =>
++        {
++            if (Visible)
++            {
++                Main.Singleton.HeaderLabel.Text = "Wolf Settings";
++                RefreshRuntimeSettings();
++            }
++        };
++    }
++
++    private void BuildView()
++    {
++        if (_built)
++            return;
++        _built = true;
++
++        var content = GetNode<VBoxContainer>("%Content");
++        content.AddChild(NewLabel("Wolf Settings", 34, new Color(0.90f, 0.95f, 1.0f)));
++        content.AddChild(NewLabel("Session retention applies immediately. HDR display metadata applies to the next desktop session.", 18, new Color(0.65f, 0.72f, 0.82f)));
++        content.AddChild(Spacer(18));
++
++        var card = NewCard();
++        var cardContent = new VBoxContainer();
++        cardContent.AddThemeConstantOverride("separation", 12);
++        card.AddChild(cardContent);
++        cardContent.AddChild(NewLabel("Session behaviour", 24, new Color(0.40f, 0.80f, 1.0f)));
++        cardContent.AddChild(NewLabel("When the last client disconnects from a single-player game, keep it running for:", 18));
++
++        _gracePicker = new OptionButton
++        {
++            CustomMinimumSize = new Vector2(500, 46),
++            TooltipText = "Applied to the next disconnect immediately."
++        };
++        foreach (var seconds in _graceOptions)
++            _gracePicker.AddItem(GraceLabel(seconds));
++        cardContent.AddChild(_gracePicker);
++
++        cardContent.AddChild(NewLabel("Virtual HDR display peak (nits)", 20, new Color(0.40f, 0.80f, 1.0f)));
++        cardContent.AddChild(NewLabel("Reported to HDR games as the virtual display's peak. This does not change KDE's own calibration or any game's paper-white / brightness setting.", 18));
++        _hdrPeakNits = new SpinBox
++        {
++            MinValue = 100,
++            MaxValue = 10000,
++            Step = 1,
++            Rounded = true,
++            CustomMinimumSize = new Vector2(500, 46),
++            TooltipText = "100–10000 nits. Restart the KDE desktop after saving so its nested display reads the new metadata."
++        };
++        cardContent.AddChild(_hdrPeakNits);
++
++        var actions = new HBoxContainer();
++        actions.AddThemeConstantOverride("separation", 10);
++        var apply = new Button { Text = "Apply now", CustomMinimumSize = new Vector2(180, 44) };
++        apply.Pressed += ApplyRuntimeSettings;
++        var refresh = new Button { Text = "Reload", CustomMinimumSize = new Vector2(140, 44) };
++        refresh.Pressed += RefreshRuntimeSettings;
++        actions.AddChild(apply);
++        actions.AddChild(refresh);
++        cardContent.AddChild(actions);
++
++        _status = NewLabel("Loading current service settings…", 17, new Color(0.65f, 0.72f, 0.82f));
++        cardContent.AddChild(_status);
++        content.AddChild(card);
++        content.AddChild(Spacer(20));
++
++        var restartCard = NewCard();
++        var restartContent = new VBoxContainer();
++        restartContent.AddThemeConstantOverride("separation", 12);
++        restartCard.AddChild(restartContent);
++        restartContent.AddChild(NewLabel("Service recovery", 24, new Color(1.0f, 0.72f, 0.40f)));
++        restartContent.AddChild(NewLabel("Restart Wolf if a stream is stuck. This stops every active stream and reconnects the service in a few seconds.", 18));
++        var restart = new Button { Text = "Restart Wolf service", CustomMinimumSize = new Vector2(260, 46) };
++        restart.Pressed += RestartWolfService;
++        restartContent.AddChild(restart);
++        content.AddChild(restartCard);
++        content.AddChild(Spacer(20));
++        content.AddChild(NewLabel("Stream profiles", 24, new Color(0.40f, 0.80f, 1.0f)));
++        content.AddChild(NewLabel("HDR peak 1000 nits · SDR reference white 203 nits\nEncoder, HDR, and display-mode changes remain launch-time settings to avoid disrupting a live game.", 18, new Color(0.65f, 0.72f, 0.82f)));
++        RefreshRuntimeSettings();
++    }
++
++    private async void RefreshRuntimeSettings()
+     {
+-        get
++        if (_status is null || _gracePicker is null || _hdrPeakNits is null)
++            return;
++
++        var settings = await WolfApi.GetRuntimeSettings();
++        if (settings?.Success != true)
+         {
+-            return false;
++            _status.Text = "Service settings are unavailable. This Wolf version needs the runtime-settings API.";
++            return;
+         }
+-        set
++
++        var selected = System.Array.IndexOf(_graceOptions, settings.SinglePlayerDisconnectGraceSeconds);
++        if (selected < 0)
+         {
+-            ProfileSettings.Visible = !ProfileSettings.Visible;
+-            AppSettings.Visible = !AppSettings.Visible;
++            _gracePicker.AddItem($"Custom: {GraceLabel(settings.SinglePlayerDisconnectGraceSeconds)}");
++            selected = _gracePicker.ItemCount - 1;
+         }
++        _gracePicker.Select(selected);
++        _hdrPeakNits.Value = settings.HdrPeakNits;
++        _status.Text = $"Active: {GraceLabel(settings.SinglePlayerDisconnectGraceSeconds)} · virtual HDR peak {settings.HdrPeakNits} nits. Restart KDE after changing the HDR peak.";
+     }
+ 
+-    //private readonly List<Node> InstanciatedNodes = [];
+-
+-    public override void _Ready()
++    private async void ApplyRuntimeSettings()
+     {
+-        if (Engine.IsEditorHint())
++        if (_status is null || _gracePicker is null || _hdrPeakNits is null)
++            return;
++
++        var selected = _gracePicker.Selected;
++        if (selected < 0 || selected >= _graceOptions.Length)
+         {
+-            ChildOrderChanged += EditorDynamicRebuild;
+-            Init();
++            _status.Text = "Choose one of the standard retention periods before applying.";
+             return;
+         }
+ 
+-        VisibilityChanged += () =>
+-        {
+-            if (!Visible)
+-                return;
+-            Init();
+-        };
+-        Init();
++        _status.Text = "Applying…";
++        var settings = await WolfApi.UpdateRuntimeSettings(_graceOptions[selected], (int)_hdrPeakNits.Value);
++        _status.Text = settings?.Success == true
++            ? $"Saved to Wolf TOML: {GraceLabel(settings.SinglePlayerDisconnectGraceSeconds)} · virtual HDR peak {settings.HdrPeakNits} nits. Restart KDE to apply its display metadata."
++            : "The service rejected the change; no stream was interrupted. Check that Wolf was rebuilt with the runtime-settings API.";
++    }
++
++    private async void RestartWolfService()
++    {
++        if (_status is null)
++            return;
++
++        _status.Text = "Restart requested. The current stream will disconnect now…";
++        var accepted = await WolfApi.RestartWolfService();
++        if (!accepted)
++            _status.Text = "Wolf did not accept the restart request; no stream was changed.";
+     }
+ 
+-    private void EditorDynamicRebuild()
++    public override void _Process(double delta)
+     {
+-        static void ClearOwnerlessChildren(Node parent) => parent.GetChildren().ToList().ForEach(c =>
++        if (Visible && Input.IsActionJustPressed("ui_cancel") && Main.Singleton.UserList is Control users)
++            users.Visible = true;
++    }
++
++    private static string GraceLabel(int seconds)
++    {
++        if (seconds == 0)
++            return "Stop immediately";
++
++        if (seconds % 3600 == 0)
+         {
+-            if (c.Owner is null)
+-                c.QueueFree();
+-            else
+-                ClearOwnerlessChildren(c);
+-        });
+-        ClearOwnerlessChildren(this);
+-        Init();
++            var hours = seconds / 3600;
++            return $"{hours} hour{(hours == 1 ? "" : "s")}";
++        }
++
++        return $"{seconds / 60} minutes";
+     }
+ 
+-    private void Init()
++    private static Label NewLabel(string text, int size, Color? color = null)
+     {
+-        ProfileSettings.AddChild(ThemeSettings.Create());
++        var label = new Label { Text = text, AutowrapMode = TextServer.AutowrapMode.WordSmart };
++        label.AddThemeFontSizeOverride("font_size", size);
++        if (color is not null)
++            label.AddThemeColorOverride("font_color", color.Value);
++        return label;
++    }
++
++    private static Control Spacer(float height) => new() { CustomMinimumSize = new Vector2(0, height) };
++
++    private static PanelContainer NewCard()
++    {
++        var card = new PanelContainer();
++        var style = new StyleBoxFlat
++        {
++            BgColor = new Color(0.07f, 0.09f, 0.13f),
++            BorderColor = new Color(0.18f, 0.34f, 0.52f),
++            BorderWidthLeft = 1,
++            BorderWidthTop = 1,
++            BorderWidthRight = 1,
++            BorderWidthBottom = 1,
++            CornerRadiusTopLeft = 12,
++            CornerRadiusTopRight = 12,
++            CornerRadiusBottomLeft = 12,
++            CornerRadiusBottomRight = 12,
++            ContentMarginLeft = 24,
++            ContentMarginTop = 22,
++            ContentMarginRight = 24,
++            ContentMarginBottom = 22
++        };
++        card.AddThemeStyleboxOverride("panel", style);
++        return card;
+     }
+ }
+diff --git a/src/Scenes/Main/Body/Settings/Settings.tscn b/src/Scenes/Main/Body/Settings/Settings.tscn
+index e95374e..8e00219 100644
+--- a/src/Scenes/Main/Body/Settings/Settings.tscn
++++ b/src/Scenes/Main/Body/Settings/Settings.tscn
+@@ -12,22 +12,25 @@ grow_vertical = 2
+ mouse_filter = 1
+ script = ExtResource("1_dusym")
+ 
+-[node name="ProfileSettings" type="Control" parent="."]
+-unique_name_in_owner = true
++[node name="Scroll" type="ScrollContainer" parent="."]
+ layout_mode = 1
+ anchors_preset = 15
+ anchor_right = 1.0
+ anchor_bottom = 1.0
+ grow_horizontal = 2
+ grow_vertical = 2
+-mouse_filter = 1
++horizontal_scroll_mode = 0
++
++[node name="Margin" type="MarginContainer" parent="Scroll"]
++layout_mode = 2
++size_flags_horizontal = 3
++theme_override_constants/margin_left = 54
++theme_override_constants/margin_top = 36
++theme_override_constants/margin_right = 54
++theme_override_constants/margin_bottom = 36
+ 
+-[node name="AppSettings" type="Control" parent="."]
++[node name="Content" type="VBoxContainer" parent="Scroll/Margin"]
+ unique_name_in_owner = true
+-visible = false
+-layout_mode = 1
+-anchors_preset = 15
+-anchor_right = 1.0
+-anchor_bottom = 1.0
+-grow_horizontal = 2
+-grow_vertical = 2
++layout_mode = 2
++size_flags_horizontal = 3
++theme_override_constants/separation = 4
+diff --git a/src/Scenes/Main/Header/SettingsButton.cs b/src/Scenes/Main/Header/SettingsButton.cs
+new file mode 100644
+index 0000000..9662fc9
+--- /dev/null
++++ b/src/Scenes/Main/Header/SettingsButton.cs
+@@ -0,0 +1,16 @@
++using Godot;
++using WolfUI;
++
++public partial class SettingsButton : Button
++{
++    public override void _Ready() => Pressed += OpenSettings;
++
++    private static void OpenSettings()
++    {
++        var settings = Main.Singleton.GetNodeOrNull<Control>("%Settings");
++        if (settings is not null)
++            settings.Visible = true;
++    }
++
++    public override void _ExitTree() => Pressed -= OpenSettings;
++}
+diff --git a/src/Scenes/Main/Main.tscn b/src/Scenes/Main/Main.tscn
+index 4f09835..cc35e0f 100644
+--- a/src/Scenes/Main/Main.tscn
++++ b/src/Scenes/Main/Main.tscn
+@@ -1,2 +1,2 @@
+-[gd_scene load_steps=22 format=3 uid="uid://cj111e8qqvul4"]
++[gd_scene load_steps=23 format=3 uid="uid://cj111e8qqvul4"]
+ 
+@@ -8,2 +8,3 @@
+ [ext_resource type="Script" uid="uid://cnrk2pyyp3r1p" path="res://Scenes/Main/Header/OptionsButton.cs" id="7_qdkat"]
++[ext_resource type="Script" path="res://Scenes/Main/Header/SettingsButton.cs" id="7_settings"]
+ [ext_resource type="Script" uid="uid://c4tkdw88qp173" path="res://Scenes/Main/Header/ExitButton.cs" id="8_qdkat"]
+@@ -56,2 +57,3 @@ layout_mode = 2
+ size_flags_vertical = 4
++theme_type_variation = &"HeaderBar"
+ 
+@@ -84,2 +86,3 @@ size_flags_horizontal = 3
+ size_flags_vertical = 1
++theme_type_variation = &"HeaderTitle"
+ text = "Select User"
+@@ -88,2 +91,9 @@ vertical_alignment = 1
+ 
++[node name="SettingsButton" type="Button" parent="Content/Header/MarginContainer/HBoxContainer"]
++custom_minimum_size = Vector2(104, 42)
++layout_mode = 2
++theme_type_variation = &"NavButtons"
++text = "Settings"
++script = ExtResource("7_settings")
++
+ [node name="ExitButton" type="Button" parent="Content/Header/MarginContainer/HBoxContainer"]
+@@ -124,5 +134,5 @@ layout_mode = 1
+ [node name="Settings" parent="Content/Body/VisibilitySwitcher" instance=ExtResource("11_xggvw")]
++unique_name_in_owner = true
+ visible = false
+ layout_mode = 1
+-SwitchSzene = null
+ 
+diff --git a/src/Themes/OLED_theme.tres b/src/Themes/OLED_theme.tres
+index bfd2d29..517cdaf 100644
+--- a/src/Themes/OLED_theme.tres
++++ b/src/Themes/OLED_theme.tres
+@@ -1,4 +1,4 @@
+-[gd_resource type="Theme" load_steps=9 format=3 uid="uid://v418qqxvwy87"]
++[gd_resource type="Theme" load_steps=13 format=3 uid="uid://v418qqxvwy87"]
+ 
+ [sub_resource type="StyleBoxFlat" id="StyleBoxFlat_rhp46"]
+ bg_color = Color(0.103744, 0.103744, 0.103743, 1)
+@@ -33,7 +33,67 @@ border_width_bottom = 2
+ corner_detail = 1
+ 
+ [sub_resource type="SystemFont" id="SystemFont_f7dxq"]
+-font_names = PackedStringArray("Fantasy")
++font_names = PackedStringArray("Inter", "Noto Sans", "DejaVu Sans")
++
++[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_button_normal"]
++bg_color = Color(0.075, 0.11, 0.16, 1)
++border_width_left = 1
++border_width_top = 1
++border_width_right = 1
++border_width_bottom = 1
++border_color = Color(0.19, 0.34, 0.50, 1)
++corner_radius_top_left = 8
++corner_radius_top_right = 8
++corner_radius_bottom_right = 8
++corner_radius_bottom_left = 8
++content_margin_left = 15.0
++content_margin_top = 8.0
++content_margin_right = 15.0
++content_margin_bottom = 8.0
++
++[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_button_hover"]
++bg_color = Color(0.10, 0.22, 0.34, 1)
++border_width_left = 1
++border_width_top = 1
++border_width_right = 1
++border_width_bottom = 1
++border_color = Color(0.32, 0.72, 1, 1)
++corner_radius_top_left = 8
++corner_radius_top_right = 8
++corner_radius_bottom_right = 8
++corner_radius_bottom_left = 8
++content_margin_left = 15.0
++content_margin_top = 8.0
++content_margin_right = 15.0
++content_margin_bottom = 8.0
++
++[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_button_pressed"]
++bg_color = Color(0.04, 0.16, 0.25, 1)
++border_width_left = 1
++border_width_top = 1
++border_width_right = 1
++border_width_bottom = 1
++border_color = Color(0.18, 0.58, 0.90, 1)
++corner_radius_top_left = 8
++corner_radius_top_right = 8
++corner_radius_bottom_right = 8
++corner_radius_bottom_left = 8
++content_margin_left = 15.0
++content_margin_top = 9.0
++content_margin_right = 15.0
++content_margin_bottom = 7.0
++
++[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_button_focus"]
++bg_color = Color(0.08, 0.14, 0.20, 1)
++border_width_left = 2
++border_width_top = 2
++border_width_right = 2
++border_width_bottom = 2
++border_color = Color(0.43, 0.84, 1, 1)
++corner_radius_top_left = 8
++corner_radius_top_right = 8
++corner_radius_bottom_right = 8
++corner_radius_bottom_left = 8
+ 
+ [resource]
+ default_font = SubResource("SystemFont_f7dxq")
+@@ -55,10 +115,22 @@ AppLabel/font_sizes/font_size = 25
+ AppListGrid/base_type = &"GridContainer"
+ AppListGrid/constants/columns = 5
+ AppListGrid/constants/v_separation = 24
+-Button/styles/hover = SubResource("StyleBoxEmpty_f7dxq")
++Button/colors/font_color = Color(0.86, 0.92, 0.98, 1)
++Button/colors/font_hover_color = Color(1, 1, 1, 1)
++Button/colors/font_pressed_color = Color(0.72, 0.90, 1, 1)
++Button/styles/normal = SubResource("StyleBoxFlat_button_normal")
++Button/styles/hover = SubResource("StyleBoxFlat_button_hover")
++Button/styles/pressed = SubResource("StyleBoxFlat_button_pressed")
++Button/styles/focus = SubResource("StyleBoxFlat_button_focus")
++HeaderBar/base_type = &"PanelContainer"
++HeaderBar/styles/panel = SubResource("StyleBoxFlat_af2rq")
++HeaderTitle/base_type = &"Label"
++HeaderTitle/colors/font_color = Color(0.82, 0.93, 1, 1)
++HeaderTitle/font_sizes/font_size = 26
+ NavButtons/base_type = &"Button"
+ NavButtons/colors/icon_normal_color = Color(0.813258, 0.813258, 0.813258, 1)
+-Panel/styles/panel = SubResource("StyleBoxFlat_f7dxq")
++NavButtons/colors/font_color = Color(0.72, 0.86, 0.98, 1)
++Panel/styles/panel = SubResource("StyleBoxFlat_awilq")
+ PanelContainer/styles/panel = SubResource("StyleBoxFlat_awilq")
+ PopupWindowContainer/base_type = &"PanelContainer"
+ PopupWindowContainer/styles/panel = SubResource("StyleBoxFlat_ss67d")

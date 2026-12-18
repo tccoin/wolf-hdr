@@ -9,6 +9,21 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class BuildLayout(unittest.TestCase):
+    def test_ui_image_matches_both_defaults(self):
+        build = (ROOT / 'scripts/build-hdr-nvcodec.sh').read_text()
+        self.assertIn('bash "$script_dir/build-wolf-ui.sh"', build)
+        ui = (ROOT / 'scripts/build-wolf-ui.sh').read_text()
+        for script in (build, ui):
+            self.assertIn('${WOLF_UI_IMAGE:-local/wolf-ui-hdr}', script)
+        for name in ('config.include.toml', 'config.v7.toml'):
+            text = (ROOT / 'src/moonlight-server/state/default' / name).read_text()
+            if name == 'config.include.toml':
+                text = text.split('R"for_c++_include(', 1)[1].rsplit(')for_c++_include"', 1)[0]
+            apps = tomllib.loads(text)['profiles'][0]['apps']
+            runner = next(app['runner'] for app in apps if app['title'] == 'Wolf UI')
+            self.assertEqual(runner['image'], 'local/wolf-ui-hdr')
+            self.assertIn('WOLF_UI_AUTOUPDATE=False', runner['env'])
+
     def test_public_roots(self):
         for name in ('kde-hdr.Dockerfile', 'wolf.nvcodec-runtime.Dockerfile'):
             text = (ROOT / 'docker' / name).read_text()
@@ -50,10 +65,14 @@ class BuildLayout(unittest.TestCase):
         text = (ROOT / 'src/moonlight-server/state/default/config.include.toml').read_text()
         data = tomllib.loads(text.split('R"for_c++_include(', 1)[1].rsplit(')for_c++_include"', 1)[0])
         apps = [app for profile in data['profiles'] for app in profile['apps']]
-        app = next(app for app in apps if app['title'] == 'KDE Plasma HDR')
-        self.assertEqual(app['runner']['image'], 'wolf-kde:hdr')
-        self.assertEqual(app['runner']['mounts'], [])
-        self.assertTrue(app['support_hdr'])
+        for title in ('KDE', 'Steam (KDE)'):
+            with self.subTest(title=title):
+                app = next(app for app in apps if app['title'] == title)
+                self.assertEqual(app['runner']['image'], 'wolf-kde:hdr')
+                self.assertEqual(app['runner']['mounts'], [
+                    '/etc/wolf/profile-data/user/WolfSteam/.steam:'
+                    '/var/lib/wolf-shared-steam:rw'])
+                self.assertTrue(app['support_hdr'])
 
 
 if __name__ == '__main__':

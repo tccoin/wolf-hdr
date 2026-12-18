@@ -1,0 +1,22 @@
+diff --git a/Dockerfile b/Dockerfile
+index 66503c7..731b102 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -5,7 +5,7 @@ ARG GODOT_VERSION=4.4.1
+ ##################### build wolf-ui ###########################################################
+ ###############################################################################################
+ # hadolint ignore=DL3006
+-FROM mcr.microsoft.com/dotnet/sdk:8.0-noble AS builder
++FROM mcr.microsoft.com/dotnet/sdk:8.0-noble@sha256:3d5cad4bb76fd0130aefd6c629f7267c4aad40cccc86f7fbd1c81e277b58493b AS builder
+ ARG GODOT_VERSION
+ 
+ RUN <<_INSTALL_DOTNET
+@@ -59,7 +59,7 @@ ENV PUID=0 \
+     UNAME="root"
+ 
+ COPY --from=builder /project/src/bin /usr/local/bin
+-COPY --chmod=777 scripts/startup.sh /opt/gow/startup-app.sh
++COPY --chmod=755 scripts/startup.sh /opt/gow/startup-app.sh
+ 
+ ENV XDG_RUNTIME_DIR=/tmp/.X11-unix
+ 
