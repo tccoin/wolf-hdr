@@ -1,0 +1,24 @@
+diff --git a/dlls/winebus.sys/unixlib.h b/dlls/winebus.sys/unixlib.h
+--- a/dlls/winebus.sys/unixlib.h
++++ b/dlls/winebus.sys/unixlib.h
+@@ -41,6 +41,10 @@ struct device_desc
+     UINT bus_type;
+     BOOL is_gamepad;
+     BOOL is_hidraw;
++    BOOL spoof_dualshock4;
++    BOOL spoof_dualshock4_v1;
++    BOOL spoof_dualsense;
++    BOOL use_xbox_identity;
+ 
+     WCHAR manufacturer[MAX_PATH];
+     WCHAR product[MAX_PATH];
+@@ -211,4 +215,9 @@ static inline BOOL is_dualsense_gamepad(WORD vid, WORD pid)
+     return FALSE;
+ }
+ 
++static inline BOOL is_vitapad_gamepad(WORD vid, WORD pid)
++{
++    return vid == 0x054c && pid == 0x1337;
++}
++
+ #endif /* __WINEBUS_UNIXLIB_H */

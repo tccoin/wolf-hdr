@@ -616,12 +616,10 @@ index f928648..4160a90 100644
  {
      struct device *device;
 @@ -645,7 +1042,7 @@ static void WINAPI device_query_cb( HDEVQUERY devquery, void *context, const DEV
-            /* The Sony ScePad device was already published as output- and
-             * haptics-ready by device_create(). Replacing that state with
-             * Connected here makes Wwise discard the ScePad backend before it
-             * can ask v2 for its audio endpoint. */
-            if (!(device->status & GameInputDeviceHapticInfoReady))
-                device->status = GameInputDeviceConnected;
+-            device->status = GameInputDeviceConnected;
++            /* Keep the ScePad haptics-ready state published by device_create(). */
++            if (!(device->status & GameInputDeviceHapticInfoReady))
++                device->status = GameInputDeviceConnected;
  
              LIST_FOR_EACH_ENTRY( entry, &impl->callbacks, struct device_callback, entry )
 -                device_callback_notify( entry, &device->IGameInputDevice_v0_iface, GameInputKindGamepad,
