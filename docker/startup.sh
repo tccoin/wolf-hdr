@@ -30,6 +30,12 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/sockets}
 mkdir -p "$XDG_RUNTIME_DIR"
 
 if [ -z "${PULSE_SERVER:-}" ] && command -v pulseaudio >/dev/null 2>&1; then
+    # This is a shared socket directory, not a private per-user runtime dir.
+    # After host reboot Docker recreates the bind source as root:root 0755;
+    # system PulseAudio drops to `pulse` and then cannot bind its socket.
+    # Sticky permissions allow both service/app users to create sockets while
+    # preventing them from removing another user's directory entries.
+    chmod 1777 "$XDG_RUNTIME_DIR"
     # Manage our own PulseAudio (the default). Bare path, no "unix:" prefix, so
     # Wolf reports it verbatim to the app containers and the socket mount matches.
     export PULSE_SERVER="$XDG_RUNTIME_DIR/pulse-socket"

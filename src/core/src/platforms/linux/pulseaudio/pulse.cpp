@@ -173,6 +173,39 @@ std::shared_ptr<VSink> create_virtual_sink(const std::shared_ptr<Server> &server
           auto result = (VSink *)data;
           logs::log(logs::debug, "[PULSE] Created virtual sink: {}", idx);
           result->sink_idx_promise.set_value(idx);
+
+          // A streamed session owns its own stereo null sink.  Make that
+          // sink and its monitor the server defaults as well as exporting
+          // PULSE_SINK and PULSE_SOURCE into the app container. Applications
+          // such as Steam Game Recording enumerate the PulseAudio *server*
+          // default rather than the app's environment, so without this they
+          // select the first permanent sink: Wolf's four-channel DualSense
+          // ScePad endpoint.  That endpoint is intentionally silent except
+          // for haptic PCM, yielding recordings with no game audio. ScePad
+          // continues to be addressed explicitly by WinePulse.
+          const auto &sink_name = result->device.sink_name;
+          auto set_default_sink = pa_context_set_default_sink(
+              c,
+              sink_name.c_str(),
+              [](pa_context *, int success, void *) {
+                if (!success) {
+                  logs::log(logs::warning, "[PULSE] Failed to set streamed virtual sink as default");
+                }
+              },
+              nullptr);
+          pa_operation_unref(set_default_sink);
+
+          const auto monitor_name = sink_name + ".monitor";
+          auto set_default_source = pa_context_set_default_source(
+              c,
+              monitor_name.c_str(),
+              [](pa_context *, int success, void *) {
+                if (!success) {
+                  logs::log(logs::warning, "[PULSE] Failed to set streamed virtual monitor as default");
+                }
+              },
+              nullptr);
+          pa_operation_unref(set_default_source);
         },
         vsink.get());
     pa_operation_unref(operation);

@@ -80,6 +80,13 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
       sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal \
  && cargo install cargo-c --version 0.10.23 --locked
 
+# Rebuild only the Pulse plugin: do not invalidate the full GStreamer/CUDA
+# toolchain for this multi-client audio isolation fix.
+FROM toolchain AS pulse-build
+COPY docker/patches/gstreamer-pulse-explicit-source-pin.patch /tmp/pulse-pin.patch
+RUN cd /src/gstreamer && git apply /tmp/pulse-pin.patch \
+ && ninja -C build -j${BUILD_JOBS} subprojects/gst-plugins-good/ext/pulse/libgstpulseaudio.so
+
 FROM toolchain AS compositor-build
 COPY third_party/gst-wayland-display/ /src/gst-wayland-display/
 WORKDIR /src/gst-wayland-display
@@ -106,6 +113,7 @@ RUN cmake -S . -B /build/wolf -G Ninja -DCMAKE_BUILD_TYPE=Release \
 
 FROM runtime-base AS runner
 COPY --from=compositor-build /opt/gst/ /opt/gst/
+COPY --from=pulse-build /src/gstreamer/build/subprojects/gst-plugins-good/ext/pulse/libgstpulseaudio.so /opt/gst/lib64/gstreamer-1.0/libgstpulseaudio.so
 COPY --from=wolf-builder /build/wolf/src/moonlight-server/wolf /wolf/wolf
 COPY --from=wolf-builder /build/wolf/src/fake-udev/fake-udev /wolf/fake-udev
 COPY docker/supervisord.conf /etc/supervisord.conf

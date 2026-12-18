@@ -34,10 +34,10 @@ struct PulseAudioRouterState {
   // session_id -> sink_index (from VirtualAudioSinkCreated)
   immer::atom<immer::map<std::string, uint32_t>> session_to_sink_idx{immer::map<std::string, uint32_t>{}};
 
-  // A KDE/Steam game runs in a lobby, while the encrypted Moonlight control
-  // channel is owned by the numeric stream session that joined that lobby.
-  // Keep this relation so ScePad audio reaches the actual controller instead
-  // of being queued against the lobby UUID.
+  // A KDE/Steam game runs in a lobby, while its ScePad endpoint belongs to
+  // the stream session that supplied the virtual DualSense. Keep this
+  // relation so haptic PCM reaches that controller rather than an arbitrary
+  // observer which also joined the lobby.
   immer::atom<immer::map<std::string, std::string>> lobby_to_moonlight_session{immer::map<std::string, std::string>{}};
 
   // The virtual USB DualSense exposes a 48 kHz quad endpoint.  Its rear pair
@@ -65,7 +65,7 @@ struct PulseAudioRouterState {
 
   void on_container_created(const events::DockerContainerCreated &ev);
   void on_container_stopped(const events::DockerContainerStopped &ev);
-  void on_lobby_joined(const events::JoinLobbyEvent &ev);
+  void on_lobby_joined(const events::JoinLobbyEvent &ev, bool owns_dualsense);
   void on_lobby_left(const events::LeaveLobbyEvent &ev);
 
   void route_sink_input_(pa_context *c, const pa_sink_input_info *info);

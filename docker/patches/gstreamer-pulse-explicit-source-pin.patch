@@ -1,0 +1,17 @@
+diff --git a/subprojects/gst-plugins-good/ext/pulse/pulsesrc.c b/subprojects/gst-plugins-good/ext/pulse/pulsesrc.c
+--- a/subprojects/gst-plugins-good/ext/pulse/pulsesrc.c
++++ b/subprojects/gst-plugins-good/ext/pulse/pulsesrc.c
+@@ -1531,6 +1531,13 @@ gst_pulsesrc_prepare (GstAudioSrc * asrc, GstAudioRingBufferSpec * spec)
+       PA_STREAM_NOT_MONOTONIC | PA_STREAM_ADJUST_LATENCY |
+       PA_STREAM_START_CORKED;
+ 
++  /* Wolf shares a Pulse server between desktops. An explicitly selected
++   * monitor must not follow another client's default-source change or a
++   * desktop policy move. Default-device captures retain normal behaviour. */
++  if (pulsesrc->device && pulsesrc->device[0]) {
++    flags |= PA_STREAM_DONT_MOVE;
++  }
++
+   if (pa_stream_connect_record (pulsesrc->stream, pulsesrc->device, &wanted,
+           flags) < 0) {
+     goto connect_failed;

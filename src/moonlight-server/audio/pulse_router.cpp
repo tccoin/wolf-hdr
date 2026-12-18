@@ -5,6 +5,7 @@
 #include <core/audio.hpp>
 #include <helpers/logger.hpp>
 
+#include <platforms/input.hpp>
 #include <pulse/pulseaudio.h>
 #include <sessions/common.hpp>
 #include <state/sessions.hpp>
@@ -63,9 +64,22 @@ setup_pulseaudio_router_handlers(const immer::box<state::AppState> &app_state,
       }));
 
   handlers.push_back(app_state->event_bus->register_handler<immer::box<events::JoinLobbyEvent>>(
-      [state](const immer::box<events::JoinLobbyEvent> &ev) {
-        if (state)
-          state->on_lobby_joined(*ev);
+      [app_state, state](const immer::box<events::JoinLobbyEvent> &ev) {
+        if (state) {
+          bool owns_dualsense = false;
+          const auto sessions = app_state->running_sessions->load();
+          if (const auto session = state::get_session_by_id(sessions.get(), ev->moonlight_session_id)) {
+            const auto joypads = session->joypads->load();
+            for (const auto &[controller_id, joypad] : *joypads) {
+              (void)controller_id;
+              if (joypad && std::holds_alternative<wolf::core::input::PS5Joypad>(*joypad)) {
+                owns_dualsense = true;
+                break;
+              }
+            }
+          }
+          state->on_lobby_joined(*ev, owns_dualsense);
+        }
       }));
 
   handlers.push_back(app_state->event_bus->register_handler<immer::box<events::LeaveLobbyEvent>>(
@@ -137,11 +151,24 @@ void PulseAudioRouterState::on_container_stopped(const events::DockerContainerSt
   }
 }
 
-void PulseAudioRouterState::on_lobby_joined(const events::JoinLobbyEvent &ev) {
+void PulseAudioRouterState::on_lobby_joined(const events::JoinLobbyEvent &ev, bool owns_dualsense) {
   if (ev.lobby_id.empty())
     return;
 
   const auto session_id = std::to_string(ev.moonlight_session_id);
+  // A multi-user lobby also receives joins from spectators and the Wolf UI.
+  // The shared ScePad endpoint has no per-listener identity, so its
+  // controller owner must be selected from the session that actually injected
+  // a virtual DualSense into the game runner. Last-join-wins sent feedback
+  // to a UI/spectator session after reconnects.
+  if (!owns_dualsense) {
+    logs::log(logs::debug,
+              "[SCEPAD_AUDIO] Ignore lobby '{}' session '{}': no virtual DualSense owner",
+              ev.lobby_id,
+              session_id);
+    return;
+  }
+
   lobby_to_moonlight_session.update([&](auto m) { return m.set(ev.lobby_id, session_id); });
   logs::log(logs::debug, "[SCEPAD_AUDIO] Map lobby '{}' to Moonlight session '{}'", ev.lobby_id, session_id);
 
@@ -165,13 +192,18 @@ void PulseAudioRouterState::on_lobby_left(const events::LeaveLobbyEvent &ev) {
     return;
 
   const auto session_id = std::to_string(ev.moonlight_session_id);
+  bool removed_owner = false;
   lobby_to_moonlight_session.update([&](auto m) {
-    if (auto mapped_session = m.find(ev.lobby_id); mapped_session && *mapped_session == session_id)
+    if (auto mapped_session = m.find(ev.lobby_id); mapped_session && *mapped_session == session_id) {
+      removed_owner = true;
       return m.erase(ev.lobby_id);
+    }
     return m;
   });
 
-  if (scepad_session_id == session_id || scepad_lobby_id == ev.lobby_id) {
+  // A stale UI/spectator leave must not tear down the controller mapping that
+  // belongs to another session in the same multi-user lobby.
+  if (removed_owner && scepad_session_id == session_id && scepad_lobby_id == ev.lobby_id) {
     scepad_session_id.clear();
     scepad_pcm.clear();
     scepad_haptics_active = false;
@@ -395,7 +427,13 @@ void PulseAudioRouterState::start_scepad_monitor_(pa_context *c) {
   if (pa_stream_connect_record(stream,
                                "control_dualsense_audio.monitor",
                                &attr,
-                               static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY)) < 0) {
+                               // A default-source change (e.g. a new lobby) can
+                               // move an ordinary record stream even when it
+                               // initially requested this monitor by name.
+                               // Pin haptics to the controller endpoint and
+                               // never upmix stereo game/music audio into RL/RR.
+                               static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE |
+                                                              PA_STREAM_NO_REMIX_CHANNELS)) < 0) {
     logs::log(logs::error, "[SCEPAD_AUDIO] cannot monitor quad sink: {}", pa_strerror(pa_context_errno(c)));
     pa_stream_unref(stream);
     return;
